@@ -10,6 +10,9 @@ preview = ["pixi-build"]
 [target.linux-64.dependencies]
 evdev = ">=1.9.2,<2"
 
+[environments]
+hilserl = { features = ["hilserl"], no-default-feature = true }
+
 [dependencies]
 isort = "==5.13.2"                                                                     # version bundled by the vscode extension
 json5 = ">=0.13.0,<0.14"                                                               # version bundled by the vscode extension
@@ -44,6 +47,50 @@ lerobot_teleoperator_devices = { git = "https://github.com/koonpeng/lerobot-ros"
 mujoco = "==3.5.0"
 pynput = ">=1.7.6,<2"
 pyspacemouse = ">=2.0.0, <3"
+
+[feature.hilserl.dependencies]
+matplotlib = "*"
+natsort = "*"
+numpy = "<2.3.0"
+opencv = "*"
+python = ">=3.12,<3.13"
+ros-kilted-aic-control-interfaces = { path = "aic_interfaces/aic_control_interfaces" }
+ros-kilted-aic-model = { path = "aic_model" }
+ros-kilted-aic-model-interfaces = { path = "aic_interfaces/aic_model_interfaces" }
+ros-kilted-aic-serl = { path = "aic_serl" }
+ros-kilted-aic-task-interfaces = { path = "aic_interfaces/aic_task_interfaces" }
+ros-kilted-geometry-msgs = "*"
+ros-kilted-rclpy = "*"
+ros-kilted-rmw-zenoh-cpp = "*"
+ros-kilted-ros-core = "*"
+ros-kilted-sensor-msgs = "*"
+ros-kilted-std-msgs = "*"
+ros-kilted-std-srvs = "*"
+ros-kilted-tf2-ros-py = "*"
+setuptools = ">=71.0.0,<81.0.0"
+tqdm = ">=4.60.0"
+
+[feature.hilserl]
+platforms = ["linux-64"]
+
+[feature.hilserl.pypi-dependencies]
+absl-py = ">=0.12.0"
+agentlace = { path = "hil-serl/agentlace", editable = true }
+chex = ">=0.1.85"
+distrax = ">=0.1.2"
+einops = ">=0.6.1"
+flax = ">=0.8.0"
+gymnasium = "==0.29.1"
+imageio = ">=2.31.1"
+jax = ">=0.4.35"
+ml-collections = ">=0.1.0"
+optax = ">=0.1.5"
+scipy = ">=1.11,<2"
+serl-launcher = { path = "hil-serl/serl_launcher", editable = true }
+wandb = ">=0.12.14"
+
+[feature.hilserl.activation]
+scripts = ["pixi_env_setup.sh"]
 
 [activation]
 scripts = ["pixi_env_setup.sh"]
