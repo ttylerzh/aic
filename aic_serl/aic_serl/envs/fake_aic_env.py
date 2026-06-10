@@ -5,7 +5,7 @@ from aic_serl.adapters import SerlObservationSpec
 
 
 class FakeAICEnv(gym.Env):
-    """Space-only environment for learner-side agent construction."""
+    """Space-only environment matching upstream SERL obs_horizon=1 wrappers."""
 
     metadata = {"render_modes": []}
 
@@ -18,11 +18,11 @@ class FakeAICEnv(gym.Env):
         self.observation_space = gym.spaces.Dict(
             {
                 "state": gym.spaces.Box(
-                    -np.inf, np.inf, shape=(spec.state_dim,), dtype=np.float32
+                    -np.inf, np.inf, shape=(1, spec.state_dim), dtype=np.float32
                 ),
                 **{
                     key: gym.spaces.Box(
-                        0, 255, shape=spec.image_shape, dtype=np.uint8
+                        0, 255, shape=(1, *spec.image_shape), dtype=np.uint8
                     )
                     for key in spec.image_keys
                 },

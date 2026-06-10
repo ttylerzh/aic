@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import time
+
+from aic_model.policy import (
+    GetObservationCallback,
+    MoveRobotCallback,
+    Policy,
+    SendFeedbackCallback,
+)
+from aic_task_interfaces.msg import Task
+from rclpy.duration import Duration
+from rclpy.time import Time
+from tf2_ros import TransformException
+
+from aic_serl.adapters import CartesianVelocityActionAdapter, ObservationAdapter
+from aic_serl.demos import (
+    GroundTruthCableInsertionExpert,
+    GroundTruthExpertConfig,
+    HilSerlDemoRecorder,
+)
+
+
+class CheatCodeDemoRecorderPolicy(Policy):
+    """Records HIL-SERL-format offline demos from ground-truth TF actions."""
+
+    def __init__(self, parent_node):
+        super().__init__(parent_node)
+        self.observation_adapter = ObservationAdapter()
+        self.action_adapter = CartesianVelocityActionAdapter()
+        self.output_dir = Path(
+            _ros_param(
+                parent_node,
+                "demo_dir",
+                os.environ.get("AIC_SERL_DEMO_DIR", "data/demos"),
+            )
+        )
+        self.exp_name = str(
+            _ros_param(
+                parent_node,
+                "demo_exp_name",
+                os.environ.get("AIC_SERL_DEMO_EXP_NAME", "cable_insertion"),
+            )
+        )
+        self.save_failed = _as_bool(
+            _ros_param(
+                parent_node,
+                "demo_save_failed",
+                _env_bool("AIC_SERL_DEMO_SAVE_FAILED", default=False),
+            )
+        )
+        self.observation_timeout_sec = float(
+            _ros_param(
+                parent_node,
+                "obs_timeout_sec",
+                _env_float("AIC_SERL_OBS_TIMEOUT_SEC", 5.0),
+            )
+        )
+        self.observation_poll_sec = float(
+            _ros_param(
+                parent_node,
+                "obs_poll_sec",
+                _env_float("AIC_SERL_OBS_POLL_SEC", 0.02),
+            )
+        )
+        self.expert_config = GroundTruthExpertConfig(
+            max_steps=int(
+                _ros_param(
+                    parent_node,
+                    "demo_max_steps",
+                    _env_int("AIC_SERL_DEMO_MAX_STEPS", 600),
+                )
+            ),
+            approach_steps=int(
+                _ros_param(
+                    parent_node,
+                    "demo_approach_steps",
+                    _env_int("AIC_SERL_DEMO_APPROACH_STEPS", 100),
+                )
+            ),
+            control_hz=float(
+                _ros_param(
+                    parent_node,
+                    "demo_control_hz",
+                    _env_float("AIC_SERL_DEMO_CONTROL_HZ", 20.0),
+                )
+            ),
+            success_distance=float(
+                _ros_param(
+                    parent_node,
+                    "demo_success_distance",
+                    _env_float("AIC_SERL_DEMO_SUCCESS_DISTANCE", 0.0),
+                )
+            ),
+        )
+        self.use_internal_success = self.expert_config.success_distance > 0.0
+        self.get_logger().info(
+            "CheatCode demo recorder config: "
+            f"demo_dir={self.output_dir}, exp_name={self.exp_name}, "
+            f"save_failed={self.save_failed}, max_steps={self.expert_config.max_steps}, "
+            f"internal_success={self.use_internal_success}"
+        )
+
+    def insert_cable(
+        self,
+        task: Task,
+        get_observation: GetObservationCallback,
+        move_robot: MoveRobotCallback,
+        send_feedback: SendFeedbackCallback,
+    ) -> bool:
+        self.get_logger().info(f"Recording ground-truth demo for task: {task.id}")
+
+        expert = GroundTruthCableInsertionExpert(
+            tf_buffer=self._parent_node._tf_buffer,
+            task=task,
+            action_adapter=self.action_adapter,
+            config=self.expert_config,
+        )
+        if not self._wait_for_required_frames(expert, send_feedback):
+            return False
+
+        try:
+            obs = self._read_observation(get_observation)
+        except TimeoutError as exc:
+            self.get_logger().error(str(exc))
+            send_feedback(str(exc))
+            return False
+
+        recorder = HilSerlDemoRecorder(
+            output_dir=self.output_dir,
+            exp_name=self.exp_name,
+        )
+        success = False
+        final_step = 0
+
+        for step in range(self.expert_config.max_steps):
+            final_step = step + 1
+            try:
+                action, expert_info = expert.sample_action(step)
+            except TransformException as exc:
+                self._log_warn(f"TF lookup failed during demo recording: {exc}")
+                self.sleep_for(self.observation_poll_sec)
+                continue
+
+            motion_update = self.action_adapter.to_motion_update(action, self.get_clock())
+            motion_update_sent = move_robot(motion_update=motion_update)
+            self._sleep_control_period()
+
+            try:
+                next_obs = self._read_observation(get_observation)
+            except TimeoutError as exc:
+                self.get_logger().error(str(exc))
+                send_feedback(str(exc))
+                return False
+
+            if self.use_internal_success:
+                try:
+                    success = expert.succeeded()
+                except TransformException:
+                    success = False
+            done = (
+                (self.use_internal_success and success)
+                or expert.finished_descent()
+                or final_step >= self.expert_config.max_steps
+            )
+            info = {
+                **expert_info,
+                "task_id": task.id,
+                "episode_step": final_step,
+                "motion_update_sent": bool(motion_update_sent is not False),
+                "success": bool(success),
+                "succeed": bool(success),
+                "internal_success_enabled": bool(self.use_internal_success),
+                "truncated": bool(done and not success),
+            }
+            recorder.append(
+                observation=obs,
+                action=action,
+                next_observation=next_obs,
+                reward=1.0 if success else 0.0,
+                done=done,
+                info=info,
+            )
+            obs = next_obs
+
+            if final_step % 20 == 0 or done:
+                if self.use_internal_success:
+                    send_feedback(
+                        f"Recorded {final_step} demo steps; "
+                        f"success={success}; "
+                        f"distance={expert_info['plug_port_distance']:.4f}"
+                    )
+                else:
+                    send_feedback(
+                        f"Recorded {final_step} demo steps; "
+                        "internal success disabled; "
+                        f"distance={expert_info['plug_port_distance']:.4f}"
+                    )
+            if done:
+                break
+
+        should_save = bool(recorder.transitions) and (
+            not self.use_internal_success or success or self.save_failed
+        )
+        if should_save:
+            path = recorder.save(demos_count=1)
+            message = (
+                f"Saved {len(recorder.transitions)} HIL-SERL demo transitions to {path}"
+            )
+            self.get_logger().info(message)
+            send_feedback(message)
+        else:
+            message = (
+                "Ground-truth demo did not reach success; no demo pickle was saved. "
+                "Set -p demo_save_failed:=true or AIC_SERL_DEMO_SAVE_FAILED=1 "
+                "to keep failed trajectories."
+            )
+            self._log_warn(message)
+            send_feedback(message)
+        return bool(success) if self.use_internal_success else bool(recorder.transitions)
+
+    def _wait_for_required_frames(
+        self,
+        expert: GroundTruthCableInsertionExpert,
+        send_feedback: SendFeedbackCallback,
+    ) -> bool:
+        for frame in expert.required_frames:
+            if not self._wait_for_tf("base_link", frame):
+                send_feedback(f"Missing ground-truth TF frame: {frame}")
+                return False
+        return True
+
+    def _wait_for_tf(
+        self,
+        target_frame: str,
+        source_frame: str,
+        timeout_sec: float = 10.0,
+    ) -> bool:
+        start = self.time_now()
+        timeout = Duration(seconds=timeout_sec)
+        attempt = 0
+        while (self.time_now() - start) < timeout:
+            try:
+                self._parent_node._tf_buffer.lookup_transform(
+                    target_frame,
+                    source_frame,
+                    Time(),
+                )
+                return True
+            except TransformException:
+                if attempt % 20 == 0:
+                    self.get_logger().info(
+                        f"Waiting for transform '{source_frame}' -> '{target_frame}' "
+                        "with ground_truth:=true..."
+                    )
+                attempt += 1
+                self.sleep_for(0.1)
+        self.get_logger().error(
+            f"Transform '{source_frame}' not available after {timeout_sec}s"
+        )
+        return False
+
+    def _read_observation(self, get_observation: GetObservationCallback) -> dict:
+        deadline = time.monotonic() + self.observation_timeout_sec
+        observation = get_observation()
+        while observation is None and time.monotonic() < deadline:
+            self.sleep_for(self.observation_poll_sec)
+            observation = get_observation()
+        if observation is None:
+            raise TimeoutError(
+                f"No AIC observation received within "
+                f"{self.observation_timeout_sec:.2f}s."
+            )
+        return self.observation_adapter.to_serl_flat(observation)
+
+    def _sleep_control_period(self) -> None:
+        if self.expert_config.control_hz <= 0.0:
+            return
+        self.sleep_for(1.0 / self.expert_config.control_hz)
+
+    def _log_warn(self, message: str) -> None:
+        logger = self.get_logger()
+        if hasattr(logger, "warn"):
+            logger.warn(message)
+        else:
+            logger.warning(message)
+
+
+def _env_int(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    return int(value) if value else default
+
+
+def _env_float(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    return float(value) if value else default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return _as_bool(value)
+
+
+def _ros_param(parent_node, name: str, default):
+    if not all(
+        hasattr(parent_node, attr)
+        for attr in ("declare_parameter", "get_parameter")
+    ):
+        return default
+    if hasattr(parent_node, "has_parameter") and parent_node.has_parameter(name):
+        parameter = parent_node.get_parameter(name)
+    else:
+        parameter = parent_node.declare_parameter(name, default)
+    return getattr(parameter, "value", default)
+
+
+def _as_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.lower() in {"1", "true", "yes", "on"}
+    return bool(value)
