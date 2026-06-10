@@ -1,6 +1,8 @@
 import gymnasium as gym
 import numpy as np
 
+from aic_serl.adapters import SerlObservationSpec
+
 
 class FakeAICEnv(gym.Env):
     """Space-only environment for learner-side agent construction."""
@@ -9,15 +11,21 @@ class FakeAICEnv(gym.Env):
 
     def __init__(self):
         super().__init__()
+        spec = SerlObservationSpec()
         self.action_space = gym.spaces.Box(
             low=-1.0, high=1.0, shape=(6,), dtype=np.float32
         )
         self.observation_space = gym.spaces.Dict(
             {
-                "state": gym.spaces.Box(-np.inf, np.inf, shape=(31,), dtype=np.float32),
-                "left": gym.spaces.Box(0, 255, shape=(128, 128, 3), dtype=np.uint8),
-                "center": gym.spaces.Box(0, 255, shape=(128, 128, 3), dtype=np.uint8),
-                "right": gym.spaces.Box(0, 255, shape=(128, 128, 3), dtype=np.uint8),
+                "state": gym.spaces.Box(
+                    -np.inf, np.inf, shape=(spec.state_dim,), dtype=np.float32
+                ),
+                **{
+                    key: gym.spaces.Box(
+                        0, 255, shape=spec.image_shape, dtype=np.uint8
+                    )
+                    for key in spec.image_keys
+                },
             }
         )
 
