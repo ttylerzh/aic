@@ -22,6 +22,7 @@ setup(
             "train_rlpd_aic = aic_serl.training.train_rlpd_aic:main",
             "train_bc_aic = aic_serl.training.train_bc_aic:main",
             "train_hgdagger_aic = aic_serl.training.train_hgdagger_aic:main",
+            "view_demo_aic = aic_serl.demos.demo_viewer:main",
         ],
     },
 )
