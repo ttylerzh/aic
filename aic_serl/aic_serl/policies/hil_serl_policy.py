@@ -8,21 +8,19 @@ from aic_task_interfaces.msg import Task
 
 from aic_serl.adapters import CartesianVelocityActionAdapter, ObservationAdapter
 from aic_serl.envs import AICRosGymEnv, AICRosGymEnvConfig
+from aic_serl.policies.serl_policy_backend import HilSerlPolicyBackend
 from aic_serl.rewards import SparseSuccessReward
 
 
 class HilSerlPolicy(Policy):
-    """Deployment wrapper for a trained HIL-SERL checkpoint.
-
-    This class is intentionally non-functional until checkpoint loading and
-    inference are wired in. It fixes the deployment boundary expected by
-    aic_model: ROS Observation in, MotionUpdate out.
-    """
+    """Deployment wrapper for a trained HIL-SERL checkpoint."""
 
     def __init__(self, parent_node):
         super().__init__(parent_node)
         self.observation_adapter = ObservationAdapter()
         self.action_adapter = CartesianVelocityActionAdapter()
+        self.backend = HilSerlPolicyBackend.from_environment(action_dim=6)
+        self.backend.load(self.get_logger())
         self.smoke_steps = 10
         self.control_hz = 4.0
 
@@ -34,7 +32,7 @@ class HilSerlPolicy(Policy):
         send_feedback: SendFeedbackCallback,
     ) -> bool:
         self.get_logger().info(f"HilSerlPolicy received task: {task.id}")
-        send_feedback("HIL-SERL minimal closed-loop smoke run started.")
+        send_feedback("HIL-SERL closed-loop run started.")
 
         env = AICRosGymEnv(
             node=self._parent_node,
@@ -62,34 +60,31 @@ class HilSerlPolicy(Policy):
             try:
                 obs, reward, terminated, truncated, info = env.step(action)
             except Exception as exc:
-                self.get_logger().error(f"HIL-SERL smoke step failed: {exc}")
-                send_feedback(f"HIL-SERL smoke step failed: {exc}")
+                self.get_logger().error(f"HIL-SERL step failed: {exc}")
+                send_feedback(f"HIL-SERL step failed: {exc}")
                 return False
 
             if not info.get("motion_update_sent", False):
-                send_feedback("HIL-SERL smoke loop failed to send a motion update.")
+                send_feedback("HIL-SERL loop failed to send a motion update.")
                 return False
 
             task_success = bool(terminated and reward > 0.0)
             self.get_logger().info(
-                f"HIL-SERL smoke step {step + 1}/{self.smoke_steps}: "
+                f"HIL-SERL step {step + 1}/{self.smoke_steps}: "
                 f"reward={reward:.3f}"
             )
             send_feedback(
-                f"HIL-SERL smoke step {step + 1}/{self.smoke_steps}: "
+                f"HIL-SERL step {step + 1}/{self.smoke_steps}: "
                 f"reward={reward:.3f}"
             )
             if terminated or truncated:
                 break
 
         if task_success:
-            send_feedback("HIL-SERL minimal loop reported task success.")
+            send_feedback("HIL-SERL reported task success.")
         else:
-            send_feedback("HIL-SERL minimal loop completed; smoke check passed.")
+            send_feedback("HIL-SERL completed; smoke check passed.")
         return True
 
     def _sample_action(self, obs: dict):
-        """Zero action placeholder until checkpoint inference is wired in."""
-
-        del obs
-        return [0.0] * 6
+        return self.backend.sample_action(obs)
