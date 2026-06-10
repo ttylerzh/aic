@@ -77,11 +77,11 @@ class HilSerlDemoRecorder:
         self.transitions.append(transition)
         return transition
 
-    def save(self, *, demos_count: int = 1) -> Path:
+    def save(self) -> Path:
         output_dir = Path(self.output_dir).expanduser()
         output_dir.mkdir(parents=True, exist_ok=True)
         timestamp = dt.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        path = output_dir / f"{self.exp_name}_{demos_count}_demos_{timestamp}.pkl"
+        path = output_dir / f"{self.exp_name}_{timestamp}.pkl"
         with path.open("wb") as f:
             pkl.dump(self.transitions, f)
         return path

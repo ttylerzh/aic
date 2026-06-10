@@ -205,7 +205,7 @@ class CheatCodeDemoRecorderPolicy(Policy):
             not self.use_internal_success or success or self.save_failed
         )
         if should_save:
-            path = recorder.save(demos_count=1)
+            path = recorder.save()
             message = (
                 f"Saved {len(recorder.transitions)} HIL-SERL demo transitions to {path}"
             )
