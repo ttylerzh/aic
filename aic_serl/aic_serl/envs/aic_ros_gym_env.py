@@ -39,9 +39,10 @@ class AICRosGymEnvConfig:
 class AICRosGymEnv(gym.Env):
     """Gymnasium facade for online SERL training against the AIC ROS stack.
 
-    This is intentionally a thin scaffold. The ROS subscriptions, spawning,
-    reset policy, and reward implementation should be added behind this API so
-    HIL-SERL's actor loop can stay close to the upstream version.
+    This intentionally keeps ROS control and HIL-SERL transition formatting
+    behind a small Gymnasium API. By default it does not infer task success;
+    wire a task-specific success_fn/reward_fn here when a real online reward
+    source is available.
     """
 
     metadata = {"render_modes": []}
@@ -78,25 +79,18 @@ class AICRosGymEnv(gym.Env):
         spec = self.observation_adapter.spec
         self.observation_space = gym.spaces.Dict(
             {
-                "state": gym.spaces.Dict(
-                    {
-                        key: gym.spaces.Box(
-                            -np.inf,
-                            np.inf,
-                            shape=(spec.state_dims[key],),
-                            dtype=np.float32,
-                        )
-                        for key in spec.state_keys
-                    }
+                "state": gym.spaces.Box(
+                    -np.inf,
+                    np.inf,
+                    shape=(1, spec.state_dim),
+                    dtype=np.float32,
                 ),
-                "images": gym.spaces.Dict(
-                    {
-                        key: gym.spaces.Box(
-                            0, 255, shape=spec.image_shape, dtype=np.uint8
-                        )
-                        for key in spec.image_keys
-                    }
-                ),
+                **{
+                    key: gym.spaces.Box(
+                        0, 255, shape=(1, *spec.image_shape), dtype=np.uint8
+                    )
+                    for key in spec.image_keys
+                },
             }
         )
 
@@ -150,7 +144,7 @@ class AICRosGymEnv(gym.Env):
                 f"No AIC observation received within "
                 f"{self.config.observation_timeout_sec:.2f}s."
             )
-        return self.observation_adapter.to_serl(observation)
+        return self._add_obs_horizon(self.observation_adapter.to_serl_flat(observation))
 
     def _move_robot(self, motion_update: MotionUpdate) -> bool | None:
         if self.move_robot is None:
@@ -189,3 +183,14 @@ class AICRosGymEnv(gym.Env):
         from rclpy.clock import Clock
 
         return Clock()
+
+    @staticmethod
+    def _add_obs_horizon(observation: dict) -> dict:
+        result = {}
+        for key, value in observation.items():
+            array = np.asarray(value)
+            if key == "state":
+                result[key] = array[None] if array.ndim == 1 else array
+            else:
+                result[key] = array[None] if array.ndim == 3 else array
+        return result

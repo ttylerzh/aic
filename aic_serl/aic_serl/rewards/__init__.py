@@ -1,5 +1,3 @@
-"""Reward functions for AIC SERL training."""
+"""Reward extension points for AIC SERL training."""
 
-from aic_serl.rewards.sparse_success import SparseSuccessReward
-
-__all__ = ["SparseSuccessReward"]
+__all__: list[str] = []

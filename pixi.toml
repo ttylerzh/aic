@@ -87,6 +87,8 @@ ml-collections = ">=0.1.0"
 optax = ">=0.1.5"
 scipy = ">=1.11,<2"
 serl-launcher = { path = "hil-serl/serl_launcher", editable = true }
+tensorflow = ">=2.15.0"
+tf-keras = "*"
 wandb = ">=0.12.14"
 
 [feature.hilserl.activation]
