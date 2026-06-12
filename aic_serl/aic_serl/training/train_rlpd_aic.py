@@ -14,17 +14,9 @@ import jax.numpy as jnp
 import flax.linen as nn
 import numpy as np
 import tqdm
-from flax.training import checkpoints
+from flax.core import frozen_dict
 
-from agentlace.trainer import TrainerServer
-from serl_launcher.agents.continuous.sac import SACAgent
-from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
-from serl_launcher.utils.launcher import (
-    make_trainer_config,
-    make_wandb_logger,
-)
 from serl_launcher.utils.timer_utils import Timer
-from serl_launcher.utils.train_utils import concat_batches
 
 from aic_serl.adapters import SerlObservationSpec
 from aic_serl.configs import CableInsertionTrainConfig
@@ -34,6 +26,22 @@ from aic_serl.envs import FakeAICEnv
 
 if not hasattr(jax, "tree_map"):
     jax.tree_map = jax.tree_util.tree_map
+
+
+def concat_batches(offline_batch, online_batch, axis=1):
+    if not isinstance(offline_batch, dict):
+        offline_batch = offline_batch.unfreeze()
+    if not isinstance(online_batch, dict):
+        online_batch = online_batch.unfreeze()
+
+    batch = {}
+    for key, offline_value in offline_batch.items():
+        online_value = online_batch[key]
+        if isinstance(offline_value, dict):
+            batch[key] = concat_batches(offline_value, online_value, axis=axis)
+        else:
+            batch[key] = jnp.concatenate((offline_value, online_value), axis=axis)
+    return frozen_dict.freeze(batch)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -186,6 +194,8 @@ def config_from_args(args: argparse.Namespace) -> CableInsertionTrainConfig:
 
 def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -> None:
     devices = jax.local_devices()
+    from flax.training import checkpoints
+
     sharding = make_sharding(devices)
     if config.batch_size % 2 != 0:
         raise ValueError(
@@ -241,6 +251,8 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
 
     wandb_logger = None
     if args.wandb:
+        from serl_launcher.utils.launcher import make_wandb_logger
+
         wandb_logger = make_wandb_logger(
             project="aic-serl",
             description="cable_insertion_rlpd",
@@ -263,7 +275,7 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
     )
 
 
-def make_agent(config: CableInsertionTrainConfig, env: FakeAICEnv, seed: int) -> SACAgent:
+def make_agent(config: CableInsertionTrainConfig, env: FakeAICEnv, seed: int):
     if config.setup_mode != "single-arm-fixed-gripper":
         raise NotImplementedError(
             f"AIC currently wires the fixed-gripper SAC agent only, got "
@@ -281,6 +293,8 @@ def make_agent(config: CableInsertionTrainConfig, env: FakeAICEnv, seed: int) ->
 
 
 def make_replay_buffer(config: CableInsertionTrainConfig, env: FakeAICEnv):
+    from serl_launcher.data.data_store import MemoryEfficientReplayBufferDataStore
+
     return MemoryEfficientReplayBufferDataStore(
         env.observation_space,
         env.action_space,
@@ -298,15 +312,15 @@ def make_sac_pixel_agent_aic(
     encoder_type: str,
     discount: float,
     load_pretrained_encoder: bool,
-) -> SACAgent:
+):
     from functools import partial
 
+    from serl_launcher.agents.continuous.sac import SACAgent
     from serl_launcher.common.encoding import EncodingWrapper
     from serl_launcher.networks.actor_critic_nets import Critic, Policy, ensemblize
     from serl_launcher.networks.lagrange import GeqLagrangeMultiplier
     from serl_launcher.networks.mlp import MLP
     from serl_launcher.utils.launcher import make_batch_augmentation_func
-    from serl_launcher.utils.train_utils import load_resnet10_params
     from serl_launcher.vision.resnet_v1 import (
         PreTrainedResNetEncoder,
         resnetv1_configs,
@@ -412,6 +426,8 @@ def make_sac_pixel_agent_aic(
         augmentation_function=make_batch_augmentation_func(image_keys),
     )
     if use_pretrained_arch:
+        from serl_launcher.utils.train_utils import load_resnet10_params
+
         agent = load_resnet10_params(agent, image_keys)
     return agent
 
@@ -458,6 +474,9 @@ def learner_loop(
     demo_buffer,
     wandb_logger,
 ) -> None:
+    from agentlace.trainer import TrainerServer
+    from serl_launcher.utils.launcher import make_trainer_config
+
     step_holder = {"step": start_step}
     received_transitions: dict[str, list[dict[str, Any]]] = {
         "actor_env": [],
@@ -628,6 +647,8 @@ def wait_for_online_data(replay_buffer, training_starts: int) -> None:
 
 
 def save_checkpoint(checkpoint_path: Path, agent, step: int) -> None:
+    from flax.training import checkpoints
+
     checkpoints.save_checkpoint(
         str(checkpoint_path.resolve()),
         agent.state,
