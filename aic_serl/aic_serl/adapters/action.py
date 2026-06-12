@@ -16,7 +16,7 @@ class ActionAdapter(Protocol):
 
 @dataclass(frozen=True)
 class CartesianVelocityActionAdapter:
-    """Maps a normalized 6D action to a Cartesian velocity command."""
+    """Maps normalized xyz or 6D actions to Cartesian velocity commands."""
 
     linear_scale: float = 0.025
     angular_scale: float = 0.25
@@ -40,8 +40,10 @@ class CartesianVelocityActionAdapter:
 
     def to_motion_update(self, action: np.ndarray, clock: Clock) -> MotionUpdate:
         action = np.asarray(action, dtype=np.float64).reshape(-1)
-        if action.shape[0] != 6:
-            raise ValueError(f"Expected 6D action, got shape {action.shape}")
+        if action.shape[0] == 3:
+            action = np.concatenate([action, np.zeros(3, dtype=np.float64)])
+        elif action.shape[0] != 6:
+            raise ValueError(f"Expected 3D xyz or 6D action, got shape {action.shape}")
 
         action = np.clip(action, -1.0, 1.0)
         motion_update = MotionUpdate()

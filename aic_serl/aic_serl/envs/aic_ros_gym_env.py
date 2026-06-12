@@ -74,7 +74,7 @@ class AICRosGymEnv(gym.Env):
         self._running_return = 0.0
 
         self.action_space = gym.spaces.Box(
-            low=-1.0, high=1.0, shape=(6,), dtype=np.float32
+            low=-1.0, high=1.0, shape=(3,), dtype=np.float32
         )
         spec = self.observation_adapter.spec
         self.observation_space = gym.spaces.Dict(

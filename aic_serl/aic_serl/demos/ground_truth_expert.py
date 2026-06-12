@@ -100,6 +100,39 @@ class GroundTruthCableInsertionExpert:
         }
         return action, info
 
+    def sample_approach_action(self, step: int) -> tuple[np.ndarray, dict[str, Any]]:
+        """Run only the CheatCode approach phase toward the aligned pose above port."""
+
+        port_tf = self._lookup_transform("base_link", self.port_frame).transform
+        plug_tf = self._lookup_transform("base_link", self.cable_tip_frame).transform
+        gripper_tf = self._lookup_transform("base_link", "gripper/tcp").transform
+        fraction = min(
+            (step + 1) / max(float(self.config.approach_steps), 1.0),
+            1.0,
+        )
+        target_xyz, target_quat = self._calc_gripper_target(
+            port_tf=port_tf,
+            plug_tf=plug_tf,
+            gripper_tf=gripper_tf,
+            slerp_fraction=fraction,
+            position_fraction=fraction,
+            z_offset=self.config.initial_z_offset,
+            reset_xy_integrator=True,
+        )
+        action = self._target_to_action(gripper_tf, target_xyz, target_quat)
+        plug_xyz = _translation_to_array(plug_tf)
+        port_xyz = _translation_to_array(port_tf)
+        info = {
+            "expert": "ground_truth_cheat_code_approach",
+            "z_offset": float(self.config.initial_z_offset),
+            "position_fraction": float(fraction),
+            "plug_port_distance": float(np.linalg.norm(port_xyz - plug_xyz)),
+            "target_position_error": float(
+                np.linalg.norm(target_xyz - _translation_to_array(gripper_tf))
+            ),
+        }
+        return action, info
+
     def succeeded(self) -> bool:
         port_tf = self._lookup_transform("base_link", self.port_frame).transform
         plug_tf = self._lookup_transform("base_link", self.cable_tip_frame).transform

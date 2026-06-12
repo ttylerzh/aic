@@ -13,7 +13,7 @@ class FakeAICEnv(gym.Env):
         super().__init__()
         spec = SerlObservationSpec()
         self.action_space = gym.spaces.Box(
-            low=-1.0, high=1.0, shape=(6,), dtype=np.float32
+            low=-1.0, high=1.0, shape=(3,), dtype=np.float32
         )
         self.observation_space = gym.spaces.Dict(
             {

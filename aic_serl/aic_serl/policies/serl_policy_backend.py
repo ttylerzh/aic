@@ -18,7 +18,7 @@ class HilSerlPolicyBackend:
     checkpoint_path: Path | None = None
     learner_ip: str | None = None
     seed: int = 42
-    action_dim: int = 6
+    action_dim: int = 3
     encoder_type: str = "resnet-pretrained"
     load_pretrained_encoder: bool = False
     discount: float = 0.97
@@ -40,7 +40,7 @@ class HilSerlPolicyBackend:
     _sample_count: int = 0
 
     @classmethod
-    def from_environment(cls, *, action_dim: int = 6) -> "HilSerlPolicyBackend":
+    def from_environment(cls, *, action_dim: int = 3) -> "HilSerlPolicyBackend":
         checkpoint = (
             os.environ.get("AIC_SERL_CHECKPOINT_PATH")
             or os.environ.get("AIC_SERL_CHECKPOINT")

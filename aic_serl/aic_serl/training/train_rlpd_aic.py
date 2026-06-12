@@ -237,13 +237,24 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
     inserted = load_demo_transitions(
         demo_paths,
         demo_buffer,
+        action_dim=config.action_dim,
         terminal_reward=not args.no_demo_terminal_reward,
     )
     print_green(f"Loaded {inserted} demo transitions from {len(demo_paths)} file(s).")
     print_green(f"Demo buffer size: {len(demo_buffer)}")
     if not args.no_resume:
-        restore_saved_transitions(args.checkpoint_path, "buffer", replay_buffer)
-        restore_saved_transitions(args.checkpoint_path, "demo_buffer", demo_buffer)
+        restore_saved_transitions(
+            args.checkpoint_path,
+            "buffer",
+            replay_buffer,
+            action_dim=config.action_dim,
+        )
+        restore_saved_transitions(
+            args.checkpoint_path,
+            "demo_buffer",
+            demo_buffer,
+            action_dim=config.action_dim,
+        )
 
     if args.dry_run:
         print_green("Dry run complete. Exiting before learner loop.")
@@ -661,6 +672,8 @@ def restore_saved_transitions(
     checkpoint_path: Path,
     folder_name: str,
     replay_buffer,
+    *,
+    action_dim: int,
 ) -> int:
     buffer_dir = checkpoint_path / folder_name
     if not buffer_dir.exists():
@@ -674,7 +687,9 @@ def restore_saved_transitions(
         if not isinstance(transitions, list):
             raise ValueError(f"Expected list of transitions in {path}")
         for transition in transitions:
-            replay_buffer.insert(normalize_transition(transition, spec))
+            replay_buffer.insert(
+                normalize_transition(transition, spec, action_dim=action_dim)
+            )
             count += 1
     if count:
         print_green(
@@ -720,6 +735,7 @@ def load_demo_transitions(
     paths: list[Path],
     replay_buffer,
     *,
+    action_dim: int,
     terminal_reward: bool = True,
 ) -> int:
     count = 0
@@ -735,6 +751,7 @@ def load_demo_transitions(
                 normalize_transition(
                     transition,
                     spec,
+                    action_dim=action_dim,
                     terminal_success=terminal_reward and is_last,
                 )
             )
@@ -746,6 +763,7 @@ def normalize_transition(
     transition: dict[str, Any],
     spec: SerlObservationSpec,
     *,
+    action_dim: int,
     terminal_success: bool = False,
 ) -> dict[str, Any]:
     done = bool(transition.get("dones", False) or terminal_success)
@@ -755,7 +773,7 @@ def normalize_transition(
     reward = np.float32(1.0 if terminal_success else transition.get("rewards", 0.0))
     return {
         "observations": normalize_observation(transition["observations"], spec),
-        "actions": np.asarray(transition["actions"], dtype=np.float32).reshape(-1),
+        "actions": normalize_action(transition["actions"], action_dim),
         "next_observations": normalize_observation(
             transition["next_observations"],
             spec,
@@ -764,6 +782,18 @@ def normalize_transition(
         "masks": np.float32(masks),
         "dones": done,
     }
+
+
+def normalize_action(action: Any, action_dim: int) -> np.ndarray:
+    array = np.asarray(action, dtype=np.float32).reshape(-1)
+    if array.shape[0] == action_dim:
+        return array
+    if array.shape[0] > action_dim:
+        # Allows reusing older 6D demo/buffer pickles after switching AIC to xyz actions.
+        return array[:action_dim]
+    raise ValueError(
+        f"Expected action dim at least {action_dim}, got {array.shape[0]}."
+    )
 
 
 def normalize_observation(obs: dict[str, Any], spec: SerlObservationSpec) -> dict:

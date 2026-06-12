@@ -177,7 +177,9 @@ class CheatCodeDemoRecorderPolicy(Policy):
             }
             recorder.append(
                 observation=obs,
-                action=action,
+                # Store the 3D xyz action that the RL actor will learn.
+                # The full 6D expert action above is only used for robot motion.
+                action=action[:3],
                 next_observation=next_obs,
                 reward=1.0 if success else 0.0,
                 done=done,
