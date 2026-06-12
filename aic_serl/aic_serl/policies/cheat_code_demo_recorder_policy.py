@@ -100,6 +100,7 @@ class CheatCodeDemoRecorderPolicy(Policy):
             "CheatCode demo recorder config: "
             f"demo_dir={self.output_dir}, exp_name={self.exp_name}, "
             f"save_failed={self.save_failed}, max_steps={self.expert_config.max_steps}, "
+            f"approach_steps={self.expert_config.approach_steps}, "
             f"internal_success={self.use_internal_success}"
         )
 
@@ -121,6 +122,13 @@ class CheatCodeDemoRecorderPolicy(Policy):
         if not self._wait_for_required_frames(expert, send_feedback):
             return False
 
+        if not self._run_unrecorded_approach(
+            expert=expert,
+            move_robot=move_robot,
+            send_feedback=send_feedback,
+        ):
+            return False
+
         try:
             obs = self._read_observation(get_observation)
         except TimeoutError as exc:
@@ -138,12 +146,13 @@ class CheatCodeDemoRecorderPolicy(Policy):
         for step in range(self.expert_config.max_steps):
             final_step = step + 1
             try:
-                action, expert_info = expert.sample_action(step)
+                expert_action, expert_info = expert.sample_insertion_action()
             except TransformException as exc:
                 self._log_warn(f"TF lookup failed during demo recording: {exc}")
                 self.sleep_for(self.observation_poll_sec)
                 continue
 
+            action = expert_action[:3]
             motion_update = self.action_adapter.to_motion_update(action, self.get_clock())
             motion_update_sent = move_robot(motion_update=motion_update)
             self._sleep_control_period()
@@ -169,6 +178,8 @@ class CheatCodeDemoRecorderPolicy(Policy):
                 **expert_info,
                 "task_id": task.id,
                 "episode_step": final_step,
+                "pre_record_approach_steps": int(self.expert_config.approach_steps),
+                "recorded_phase": "insertion",
                 "motion_update_sent": bool(motion_update_sent is not False),
                 "success": bool(success),
                 "succeed": bool(success),
@@ -177,9 +188,7 @@ class CheatCodeDemoRecorderPolicy(Policy):
             }
             recorder.append(
                 observation=obs,
-                # Store the 3D xyz action that the RL actor will learn.
-                # The full 6D expert action above is only used for robot motion.
-                action=action[:3],
+                action=action,
                 next_observation=next_obs,
                 reward=1.0 if success else 0.0,
                 done=done,
@@ -222,6 +231,46 @@ class CheatCodeDemoRecorderPolicy(Policy):
             self._log_warn(message)
             send_feedback(message)
         return bool(success) if self.use_internal_success else bool(recorder.transitions)
+
+    def _run_unrecorded_approach(
+        self,
+        *,
+        expert: GroundTruthCableInsertionExpert,
+        move_robot: MoveRobotCallback,
+        send_feedback: SendFeedbackCallback,
+    ) -> bool:
+        if self.expert_config.approach_steps <= 0:
+            return True
+
+        send_feedback(
+            "CheatCode approach started before demo recording; "
+            "approach transitions will not be saved."
+        )
+        for step in range(self.expert_config.approach_steps):
+            final_step = step + 1
+            try:
+                action, expert_info = expert.sample_approach_action(step)
+            except TransformException as exc:
+                self._log_warn(f"TF lookup failed during demo approach: {exc}")
+                self.sleep_for(self.observation_poll_sec)
+                continue
+
+            motion_update = self.action_adapter.to_motion_update(action, self.get_clock())
+            motion_update_sent = move_robot(motion_update=motion_update)
+            if motion_update_sent is False:
+                send_feedback("CheatCode approach failed to send a motion update.")
+                return False
+            self._sleep_control_period()
+
+            if final_step % 20 == 0 or final_step >= self.expert_config.approach_steps:
+                send_feedback(
+                    f"CheatCode pre-record approach "
+                    f"{final_step}/{self.expert_config.approach_steps}: "
+                    f"target_error={expert_info['target_position_error']:.4f}"
+                )
+
+        send_feedback("Demo recording will start from the aligned pose above target.")
+        return True
 
     def _wait_for_required_frames(
         self,

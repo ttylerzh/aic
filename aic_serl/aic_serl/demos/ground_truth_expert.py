@@ -60,39 +60,45 @@ class GroundTruthCableInsertionExpert:
         return (self.port_frame, self.cable_tip_frame, "gripper/tcp")
 
     def sample_action(self, step: int) -> tuple[np.ndarray, dict[str, Any]]:
+        if step < self.config.approach_steps:
+            return self._sample_action_for_phase(
+                slerp_fraction=step / max(float(self.config.approach_steps), 1.0),
+                position_fraction=step / max(float(self.config.approach_steps), 1.0),
+                z_offset=self.config.initial_z_offset,
+                reset_xy_integrator=True,
+                expert_name="ground_truth_cheat_code",
+            )
+        return self.sample_insertion_action()
+
+    def _sample_action_for_phase(
+        self,
+        *,
+        slerp_fraction: float,
+        position_fraction: float,
+        z_offset: float,
+        reset_xy_integrator: bool,
+        expert_name: str,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
         port_tf = self._lookup_transform("base_link", self.port_frame).transform
         plug_tf = self._lookup_transform("base_link", self.cable_tip_frame).transform
         gripper_tf = self._lookup_transform("base_link", "gripper/tcp").transform
-
-        if step < self.config.approach_steps:
-            fraction = step / max(float(self.config.approach_steps), 1.0)
-            reset_integrator = True
-            z_offset = self.config.initial_z_offset
-        else:
-            fraction = 1.0
-            reset_integrator = False
-            self._z_offset = max(
-                self.config.min_z_offset,
-                self._z_offset - self.config.z_step,
-            )
-            z_offset = self._z_offset
 
         target_xyz, target_quat = self._calc_gripper_target(
             port_tf=port_tf,
             plug_tf=plug_tf,
             gripper_tf=gripper_tf,
-            slerp_fraction=fraction,
-            position_fraction=fraction,
+            slerp_fraction=slerp_fraction,
+            position_fraction=position_fraction,
             z_offset=z_offset,
-            reset_xy_integrator=reset_integrator,
+            reset_xy_integrator=reset_xy_integrator,
         )
         action = self._target_to_action(gripper_tf, target_xyz, target_quat)
         plug_xyz = _translation_to_array(plug_tf)
         port_xyz = _translation_to_array(port_tf)
         info = {
-            "expert": "ground_truth_cheat_code",
+            "expert": expert_name,
             "z_offset": float(z_offset),
-            "position_fraction": float(fraction),
+            "position_fraction": float(position_fraction),
             "plug_port_distance": float(np.linalg.norm(port_xyz - plug_xyz)),
             "target_position_error": float(
                 np.linalg.norm(target_xyz - _translation_to_array(gripper_tf))
@@ -103,35 +109,32 @@ class GroundTruthCableInsertionExpert:
     def sample_approach_action(self, step: int) -> tuple[np.ndarray, dict[str, Any]]:
         """Run only the CheatCode approach phase toward the aligned pose above port."""
 
-        port_tf = self._lookup_transform("base_link", self.port_frame).transform
-        plug_tf = self._lookup_transform("base_link", self.cable_tip_frame).transform
-        gripper_tf = self._lookup_transform("base_link", "gripper/tcp").transform
         fraction = min(
             (step + 1) / max(float(self.config.approach_steps), 1.0),
             1.0,
         )
-        target_xyz, target_quat = self._calc_gripper_target(
-            port_tf=port_tf,
-            plug_tf=plug_tf,
-            gripper_tf=gripper_tf,
+        return self._sample_action_for_phase(
             slerp_fraction=fraction,
             position_fraction=fraction,
             z_offset=self.config.initial_z_offset,
             reset_xy_integrator=True,
+            expert_name="ground_truth_cheat_code_approach",
         )
-        action = self._target_to_action(gripper_tf, target_xyz, target_quat)
-        plug_xyz = _translation_to_array(plug_tf)
-        port_xyz = _translation_to_array(port_tf)
-        info = {
-            "expert": "ground_truth_cheat_code_approach",
-            "z_offset": float(self.config.initial_z_offset),
-            "position_fraction": float(fraction),
-            "plug_port_distance": float(np.linalg.norm(port_xyz - plug_xyz)),
-            "target_position_error": float(
-                np.linalg.norm(target_xyz - _translation_to_array(gripper_tf))
-            ),
-        }
-        return action, info
+
+    def sample_insertion_action(self) -> tuple[np.ndarray, dict[str, Any]]:
+        """Run the post-approach insertion/descent phase only."""
+
+        self._z_offset = max(
+            self.config.min_z_offset,
+            self._z_offset - self.config.z_step,
+        )
+        return self._sample_action_for_phase(
+            slerp_fraction=1.0,
+            position_fraction=1.0,
+            z_offset=self._z_offset,
+            reset_xy_integrator=False,
+            expert_name="ground_truth_cheat_code_insertion",
+        )
 
     def succeeded(self) -> bool:
         port_tf = self._lookup_transform("base_link", self.port_frame).transform
