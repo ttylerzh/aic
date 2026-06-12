@@ -16,16 +16,12 @@ class SerlObservationSpec:
         "tcp_vel",
         "tcp_force",
         "tcp_torque",
-        "joint_pos",
-        "tcp_error",
     )
     state_dims: ClassVar[dict[str, int]] = {
-        "tcp_pose": 7,
+        "tcp_pose": 6,
         "tcp_vel": 6,
         "tcp_force": 3,
         "tcp_torque": 3,
-        "joint_pos": 6,
-        "tcp_error": 6,
     }
 
     @property
@@ -47,7 +43,7 @@ class ObservationAdapter:
                 "right": self._image_to_numpy(observation.right_image),
             },
             "state": {
-                "tcp_pose": self._pose_to_numpy(
+                "tcp_pose": self._pose_to_xyz_euler(
                     observation.controller_state.tcp_pose
                 ),
                 "tcp_vel": self._twist_to_numpy(
@@ -68,12 +64,6 @@ class ObservationAdapter:
                         observation.wrist_wrench.wrench.torque.z,
                     ],
                     dtype=np.float32,
-                ),
-                "joint_pos": self._sequence_to_numpy(
-                    observation.joint_states.position, size=6
-                ),
-                "tcp_error": self._sequence_to_numpy(
-                    observation.controller_state.tcp_error, size=6
                 ),
             },
         }
@@ -124,19 +114,43 @@ class ObservationAdapter:
         return image.astype(np.uint8, copy=False)
 
     @staticmethod
-    def _pose_to_numpy(pose) -> np.ndarray:
+    def _pose_to_xyz_euler(pose) -> np.ndarray:
+        euler = ObservationAdapter._quat_to_euler_xyz(
+            pose.orientation.x,
+            pose.orientation.y,
+            pose.orientation.z,
+            pose.orientation.w,
+        )
         return np.array(
             [
                 pose.position.x,
                 pose.position.y,
                 pose.position.z,
-                pose.orientation.x,
-                pose.orientation.y,
-                pose.orientation.z,
-                pose.orientation.w,
+                euler[0],
+                euler[1],
+                euler[2],
             ],
             dtype=np.float32,
         )
+
+    @staticmethod
+    def _quat_to_euler_xyz(x: float, y: float, z: float, w: float) -> tuple[float, float, float]:
+        norm = np.sqrt(x * x + y * y + z * z + w * w)
+        if norm <= 0.0:
+            return 0.0, 0.0, 0.0
+        x, y, z, w = x / norm, y / norm, z / norm, w / norm
+
+        sinr_cosp = 2.0 * (w * x + y * z)
+        cosr_cosp = 1.0 - 2.0 * (x * x + y * y)
+        roll = np.arctan2(sinr_cosp, cosr_cosp)
+
+        sinp = 2.0 * (w * y - z * x)
+        pitch = np.arcsin(np.clip(sinp, -1.0, 1.0))
+
+        siny_cosp = 2.0 * (w * z + x * y)
+        cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+        yaw = np.arctan2(siny_cosp, cosy_cosp)
+        return float(roll), float(pitch), float(yaw)
 
     @staticmethod
     def _channels_for_encoding(encoding: str, image_msg) -> int:

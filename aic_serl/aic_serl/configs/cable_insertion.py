@@ -11,8 +11,6 @@ class CableInsertionTrainConfig:
         "tcp_vel",
         "tcp_force",
         "tcp_torque",
-        "joint_pos",
-        "tcp_error",
     )
     action_dim: int = 6
     batch_size: int = 256

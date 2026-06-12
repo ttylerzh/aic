@@ -752,14 +752,11 @@ def normalize_observation(obs: dict[str, Any], spec: SerlObservationSpec) -> dic
         state = obs["state"]
         if isinstance(state, dict):
             state_array = np.concatenate(
-                [
-                    np.asarray(state[key], dtype=np.float32).reshape(-1)
-                    for key in spec.state_keys
-                ],
+                [normalize_state_field(key, state[key]) for key in spec.state_keys],
                 dtype=np.float32,
             )
         else:
-            state_array = np.asarray(state, dtype=np.float32)
+            state_array = normalize_flat_state(state, spec)
         flat = {"state": state_array}
         flat.update(
             {
@@ -769,7 +766,7 @@ def normalize_observation(obs: dict[str, Any], spec: SerlObservationSpec) -> dic
         )
     else:
         flat = {
-            "state": np.asarray(obs["state"], dtype=np.float32),
+            "state": normalize_flat_state(obs["state"], spec),
             **{
                 key: np.asarray(obs[key], dtype=np.uint8)
                 for key in spec.image_keys
@@ -781,6 +778,64 @@ def normalize_observation(obs: dict[str, Any], spec: SerlObservationSpec) -> dic
     if missing:
         raise KeyError(f"Observation is missing required key(s): {missing}")
     return add_obs_horizon(flat)
+
+
+def normalize_state_field(key: str, value: Any) -> np.ndarray:
+    array = np.asarray(value, dtype=np.float32).reshape(-1)
+    if key == "tcp_pose" and array.shape[0] == 7:
+        return np.concatenate(
+            [
+                array[:3],
+                np.asarray(quat_to_euler_xyz(array[3:7]), dtype=np.float32),
+            ],
+            dtype=np.float32,
+        )
+    return array
+
+
+def normalize_flat_state(state: Any, spec: SerlObservationSpec) -> np.ndarray:
+    array = np.asarray(state, dtype=np.float32).reshape(-1)
+    if array.shape[0] == spec.state_dim:
+        return array
+    if array.shape[0] == 31 and spec.state_keys == (
+        "tcp_pose",
+        "tcp_vel",
+        "tcp_force",
+        "tcp_torque",
+    ):
+        return np.concatenate(
+            [
+                array[:3],
+                np.asarray(quat_to_euler_xyz(array[3:7]), dtype=np.float32),
+                array[7:13],
+                array[13:16],
+                array[16:19],
+            ],
+            dtype=np.float32,
+        )
+    raise ValueError(
+        f"Expected flat state dim {spec.state_dim}, got {array.shape[0]}."
+    )
+
+
+def quat_to_euler_xyz(quat: Any) -> tuple[float, float, float]:
+    x, y, z, w = np.asarray(quat, dtype=np.float64).reshape(4)
+    norm = np.sqrt(x * x + y * y + z * z + w * w)
+    if norm <= 0.0:
+        return 0.0, 0.0, 0.0
+    x, y, z, w = x / norm, y / norm, z / norm, w / norm
+
+    sinr_cosp = 2.0 * (w * x + y * z)
+    cosr_cosp = 1.0 - 2.0 * (x * x + y * y)
+    roll = np.arctan2(sinr_cosp, cosr_cosp)
+
+    sinp = 2.0 * (w * y - z * x)
+    pitch = np.arcsin(np.clip(sinp, -1.0, 1.0))
+
+    siny_cosp = 2.0 * (w * z + x * y)
+    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+    yaw = np.arctan2(siny_cosp, cosy_cosp)
+    return float(roll), float(pitch), float(yaw)
 
 
 def checkpoint_step(path: str | Path) -> int:
