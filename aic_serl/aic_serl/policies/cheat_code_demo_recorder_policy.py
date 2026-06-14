@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import time
 
+import numpy as np
 from aic_model.policy import (
     GetObservationCallback,
     MoveRobotCallback,
@@ -13,6 +14,7 @@ from aic_model.policy import (
 from aic_task_interfaces.msg import Task
 from rclpy.duration import Duration
 from rclpy.time import Time
+from std_msgs.msg import String
 from tf2_ros import TransformException
 
 from aic_serl.adapters import CartesianVelocityActionAdapter, ObservationAdapter
@@ -65,6 +67,23 @@ class CheatCodeDemoRecorderPolicy(Policy):
                 _env_float("AIC_SERL_OBS_POLL_SEC", 0.02),
             )
         )
+        self.use_insertion_event_success = _as_bool(
+            _ros_param(
+                parent_node,
+                "demo_use_insertion_event_success",
+                _env_bool("AIC_SERL_DEMO_USE_INSERTION_EVENT_SUCCESS", True),
+            )
+        )
+        self.success_hold_sec = max(
+            float(
+                _ros_param(
+                    parent_node,
+                    "demo_success_hold_sec",
+                    _env_float("AIC_SERL_DEMO_SUCCESS_HOLD_SEC", 2.0),
+                )
+            ),
+            0.0,
+        )
         self.expert_config = GroundTruthExpertConfig(
             max_steps=int(
                 _ros_param(
@@ -96,11 +115,25 @@ class CheatCodeDemoRecorderPolicy(Policy):
             ),
         )
         self.use_internal_success = self.expert_config.success_distance > 0.0
+        self._insertion_event = ""
+        self._insertion_event_sub = None
+        if self.use_insertion_event_success and hasattr(
+            parent_node,
+            "create_subscription",
+        ):
+            self._insertion_event_sub = parent_node.create_subscription(
+                String,
+                "/scoring/insertion_event",
+                self._on_insertion_event,
+                10,
+            )
         self.get_logger().info(
             "CheatCode demo recorder config: "
             f"demo_dir={self.output_dir}, exp_name={self.exp_name}, "
             f"save_failed={self.save_failed}, max_steps={self.expert_config.max_steps}, "
             f"approach_steps={self.expert_config.approach_steps}, "
+            f"event_success={self.use_insertion_event_success}, "
+            f"success_hold_sec={self.success_hold_sec}, "
             f"internal_success={self.use_internal_success}"
         )
 
@@ -112,6 +145,7 @@ class CheatCodeDemoRecorderPolicy(Policy):
         send_feedback: SendFeedbackCallback,
     ) -> bool:
         self.get_logger().info(f"Recording ground-truth demo for task: {task.id}")
+        self._insertion_event = ""
 
         expert = GroundTruthCableInsertionExpert(
             tf_buffer=self._parent_node._tf_buffer,
@@ -142,15 +176,27 @@ class CheatCodeDemoRecorderPolicy(Policy):
         )
         success = False
         final_step = 0
+        hold_steps = int(round(self.success_hold_sec * self.expert_config.control_hz))
+        hold_steps_remaining = hold_steps
+        holding_for_event = False
 
         for step in range(self.expert_config.max_steps):
             final_step = step + 1
-            try:
-                expert_action, expert_info = expert.sample_insertion_action()
-            except TransformException as exc:
-                self._log_warn(f"TF lookup failed during demo recording: {exc}")
-                self.sleep_for(self.observation_poll_sec)
-                continue
+            if holding_for_event:
+                expert_action = np.zeros(3, dtype=np.float32)
+                expert_info = {
+                    "expert": "ground_truth_cheat_code_hold",
+                    "recorded_phase": "hold_for_insertion_event",
+                    "plug_port_distance": float("nan"),
+                    "target_position_error": float("nan"),
+                }
+            else:
+                try:
+                    expert_action, expert_info = expert.sample_insertion_action()
+                except TransformException as exc:
+                    self._log_warn(f"TF lookup failed during demo recording: {exc}")
+                    self.sleep_for(self.observation_poll_sec)
+                    continue
 
             action = expert_action[:3]
             motion_update = self.action_adapter.to_motion_update(action, self.get_clock())
@@ -164,22 +210,38 @@ class CheatCodeDemoRecorderPolicy(Policy):
                 send_feedback(str(exc))
                 return False
 
-            if self.use_internal_success:
+            if self.use_insertion_event_success:
+                success = self._task_succeeded(task)
+            elif self.use_internal_success:
                 try:
                     success = expert.succeeded()
                 except TransformException:
                     success = False
+            descent_finished = expert.finished_descent()
+            if descent_finished and self.use_insertion_event_success and not success:
+                holding_for_event = True
             done = (
-                (self.use_internal_success and success)
-                or expert.finished_descent()
+                success
+                or (
+                    descent_finished
+                    and (
+                        not self.use_insertion_event_success
+                        or hold_steps_remaining <= 0
+                    )
+                )
                 or final_step >= self.expert_config.max_steps
             )
+            if holding_for_event and not success:
+                hold_steps_remaining -= 1
             info = {
                 **expert_info,
                 "task_id": task.id,
                 "episode_step": final_step,
                 "pre_record_approach_steps": int(self.expert_config.approach_steps),
-                "recorded_phase": "insertion",
+                "recorded_phase": expert_info.get("recorded_phase", "insertion"),
+                "insertion_event": self._insertion_event,
+                "event_success_enabled": bool(self.use_insertion_event_success),
+                "success_hold_steps_remaining": int(max(hold_steps_remaining, 0)),
                 "motion_update_sent": bool(motion_update_sent is not False),
                 "success": bool(success),
                 "succeed": bool(success),
@@ -197,7 +259,13 @@ class CheatCodeDemoRecorderPolicy(Policy):
             obs = next_obs
 
             if final_step % 20 == 0 or done:
-                if self.use_internal_success:
+                if self.use_insertion_event_success:
+                    send_feedback(
+                        f"Recorded {final_step} demo steps; "
+                        f"event_success={success}; "
+                        f"event={self._insertion_event or '<none>'}"
+                    )
+                elif self.use_internal_success:
                     send_feedback(
                         f"Recorded {final_step} demo steps; "
                         f"success={success}; "
@@ -213,7 +281,9 @@ class CheatCodeDemoRecorderPolicy(Policy):
                 break
 
         should_save = bool(recorder.transitions) and (
-            not self.use_internal_success or success or self.save_failed
+            not (self.use_insertion_event_success or self.use_internal_success)
+            or success
+            or self.save_failed
         )
         if should_save:
             path = recorder.save()
@@ -230,7 +300,9 @@ class CheatCodeDemoRecorderPolicy(Policy):
             )
             self._log_warn(message)
             send_feedback(message)
-        return bool(success) if self.use_internal_success else bool(recorder.transitions)
+        if self.use_insertion_event_success or self.use_internal_success:
+            return bool(success)
+        return bool(recorder.transitions)
 
     def _run_unrecorded_approach(
         self,
@@ -271,6 +343,17 @@ class CheatCodeDemoRecorderPolicy(Policy):
 
         send_feedback("Demo recording will start from the aligned pose above target.")
         return True
+
+    def _on_insertion_event(self, msg: String) -> None:
+        self._insertion_event = msg.data
+
+    def _task_succeeded(self, task: Task) -> bool:
+        if not self._insertion_event:
+            return False
+        tokens = [token for token in self._insertion_event.split("/") if token]
+        if len(tokens) < 2:
+            return False
+        return tokens[0] == task.target_module_name and tokens[1] == task.port_name
 
     def _wait_for_required_frames(
         self,

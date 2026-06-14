@@ -94,12 +94,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--random-steps", type=int)
     parser.add_argument("--discount", type=float)
     parser.add_argument(
+        "--demo-terminal-reward",
+        action="store_true",
+        help=(
+            "Relabel the last transition of each demo pickle as a successful "
+            "sparse-reward transition. This matches upstream demo assumptions, "
+            "but is disabled by default for AIC because insertion success is "
+            "reported by /scoring/insertion_event after the plug remains "
+            "inserted long enough."
+        ),
+    )
+    parser.add_argument(
         "--no-demo-terminal-reward",
         action="store_true",
         help=(
-            "Do not relabel the last transition of each demo pickle as a "
-            "successful sparse-reward transition. Keep this off only when demo "
-            "files already contain correct reward labels or include failures."
+            "Deprecated compatibility flag. Demo terminal relabeling is already "
+            "disabled unless --demo-terminal-reward is passed."
         ),
     )
     parser.add_argument(
@@ -238,10 +248,14 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
         demo_paths,
         demo_buffer,
         action_dim=config.action_dim,
-        terminal_reward=not args.no_demo_terminal_reward,
+        terminal_reward=args.demo_terminal_reward,
     )
     print_green(f"Loaded {inserted} demo transitions from {len(demo_paths)} file(s).")
     print_green(f"Demo buffer size: {len(demo_buffer)}")
+    if args.demo_terminal_reward:
+        print_green("Demo terminal reward relabeling is enabled.")
+    else:
+        print_green("Demo terminal reward relabeling is disabled.")
     if not args.no_resume:
         restore_saved_transitions(
             args.checkpoint_path,
@@ -736,7 +750,7 @@ def load_demo_transitions(
     replay_buffer,
     *,
     action_dim: int,
-    terminal_reward: bool = True,
+    terminal_reward: bool = False,
 ) -> int:
     count = 0
     spec = SerlObservationSpec()
