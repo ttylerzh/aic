@@ -4,6 +4,11 @@ from typing import ClassVar
 import numpy as np
 from aic_model_interfaces.msg import Observation
 
+from aic_serl.adapters.image_crop import (
+    ImageCrop,
+    resize_nearest,
+)
+
 
 @dataclass(frozen=True)
 class SerlObservationSpec:
@@ -32,15 +37,20 @@ class SerlObservationSpec:
 class ObservationAdapter:
     """Converts AIC Observation messages into SERL-style dict observations."""
 
-    def __init__(self, spec: SerlObservationSpec | None = None):
+    def __init__(
+        self,
+        spec: SerlObservationSpec | None = None,
+        image_crops: dict[str, ImageCrop] | None = None,
+    ):
         self.spec = spec or SerlObservationSpec()
+        self.image_crops = image_crops or {}
 
     def to_serl(self, observation: Observation) -> dict:
         return {
             "images": {
-                "left": self._image_to_numpy(observation.left_image),
-                "center": self._image_to_numpy(observation.center_image),
-                "right": self._image_to_numpy(observation.right_image),
+                "left": self._image_to_numpy("left", observation.left_image),
+                "center": self._image_to_numpy("center", observation.center_image),
+                "right": self._image_to_numpy("right", observation.right_image),
             },
             "state": {
                 "tcp_pose": self._pose_to_xyz_euler(
@@ -84,7 +94,7 @@ class ObservationAdapter:
             dtype=np.float32,
         )
 
-    def _image_to_numpy(self, image_msg) -> np.ndarray:
+    def _image_to_numpy(self, key: str, image_msg) -> np.ndarray:
         target_shape = self.spec.image_shape
         if image_msg.height == 0 or image_msg.width == 0:
             return np.zeros(target_shape, dtype=np.uint8)
@@ -109,8 +119,12 @@ class ObservationAdapter:
         elif channels == 4:
             image = image[:, :, :3]
 
+        crop = self.image_crops.get(key)
+        if crop is not None:
+            image = crop.apply(image)
+
         if image.shape != target_shape:
-            image = self._resize_nearest(image, target_shape)
+            image = resize_nearest(image, target_shape)
         return image.astype(np.uint8, copy=False)
 
     @staticmethod
@@ -174,17 +188,6 @@ class ObservationAdapter:
             return np.frombuffer(image_msg.data, dtype=np.uint8)
         except TypeError:
             return np.asarray(image_msg.data, dtype=np.uint8)
-
-    @staticmethod
-    def _resize_nearest(image: np.ndarray, target_shape: tuple[int, int, int]) -> np.ndarray:
-        target_h, target_w, target_c = target_shape
-        if image.shape[2] != target_c:
-            raise ValueError(
-                f"Expected {target_c} image channels after conversion, got {image.shape[2]}"
-            )
-        y_idx = np.linspace(0, image.shape[0] - 1, target_h).astype(np.intp)
-        x_idx = np.linspace(0, image.shape[1] - 1, target_w).astype(np.intp)
-        return image[y_idx][:, x_idx]
 
     @staticmethod
     def _sequence_to_numpy(values, *, size: int) -> np.ndarray:

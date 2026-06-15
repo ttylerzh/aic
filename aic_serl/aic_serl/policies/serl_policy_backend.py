@@ -136,7 +136,7 @@ class HilSerlPolicyBackend:
                 discount=self.discount,
                 load_pretrained_encoder=self.load_pretrained_encoder,
             )
-            env = FakeAICEnv()
+            env = FakeAICEnv(config)
             self.agent = make_sac_pixel_agent_aic(
                 seed=self.seed,
                 sample_obs=env.observation_space.sample(),

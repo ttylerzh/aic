@@ -9,7 +9,8 @@ from aic_model.policy import (
 from aic_task_interfaces.msg import Task
 from std_msgs.msg import String
 
-from aic_serl.adapters import CartesianVelocityActionAdapter, ObservationAdapter
+from aic_serl.adapters import CartesianVelocityActionAdapter
+from aic_serl.configs import make_cable_insertion_observation_adapter
 from aic_serl.demos import GroundTruthCableInsertionExpert, GroundTruthExpertConfig
 from aic_serl.demos.transition_recorder import make_hilserl_transition
 from aic_serl.envs import AICRosGymEnv, AICRosGymEnvConfig
@@ -21,7 +22,7 @@ class HilSerlPolicy(Policy):
 
     def __init__(self, parent_node):
         super().__init__(parent_node)
-        self.observation_adapter = ObservationAdapter()
+        self.observation_adapter = make_cable_insertion_observation_adapter()
         self.action_adapter = CartesianVelocityActionAdapter()
         self.backend = HilSerlPolicyBackend.from_environment(action_dim=3)
         self.backend.load(self.get_logger())

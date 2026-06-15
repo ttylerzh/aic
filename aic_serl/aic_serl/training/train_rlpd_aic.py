@@ -19,7 +19,10 @@ from flax.core import frozen_dict
 from serl_launcher.utils.timer_utils import Timer
 
 from aic_serl.adapters import SerlObservationSpec
-from aic_serl.configs import CableInsertionTrainConfig
+from aic_serl.configs import (
+    CableInsertionTrainConfig,
+    make_cable_insertion_observation_spec,
+)
 from aic_serl.demos.transition_recorder import add_obs_horizon
 from aic_serl.envs import FakeAICEnv
 
@@ -218,7 +221,7 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
             f"num_devices={len(devices)}"
         )
 
-    env = FakeAICEnv()
+    env = FakeAICEnv(config)
     agent = make_agent(config, env, args.seed)
     agent = put_tree_on_device(jax.tree_util.tree_map(jnp.asarray, agent), sharding)
 
@@ -247,6 +250,7 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
     inserted = load_demo_transitions(
         demo_paths,
         demo_buffer,
+        spec=make_cable_insertion_observation_spec(config),
         action_dim=config.action_dim,
         terminal_reward=args.demo_terminal_reward,
     )
@@ -261,12 +265,14 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
             args.checkpoint_path,
             "buffer",
             replay_buffer,
+            spec=make_cable_insertion_observation_spec(config),
             action_dim=config.action_dim,
         )
         restore_saved_transitions(
             args.checkpoint_path,
             "demo_buffer",
             demo_buffer,
+            spec=make_cable_insertion_observation_spec(config),
             action_dim=config.action_dim,
         )
 
@@ -687,6 +693,7 @@ def restore_saved_transitions(
     folder_name: str,
     replay_buffer,
     *,
+    spec: SerlObservationSpec,
     action_dim: int,
 ) -> int:
     buffer_dir = checkpoint_path / folder_name
@@ -694,7 +701,6 @@ def restore_saved_transitions(
         return 0
 
     count = 0
-    spec = SerlObservationSpec()
     for path in sorted(buffer_dir.glob("transitions_*.pkl")):
         with path.open("rb") as f:
             transitions = pkl.load(f)
@@ -749,11 +755,11 @@ def load_demo_transitions(
     paths: list[Path],
     replay_buffer,
     *,
+    spec: SerlObservationSpec,
     action_dim: int,
     terminal_reward: bool = False,
 ) -> int:
     count = 0
-    spec = SerlObservationSpec()
     for path in paths:
         with path.open("rb") as f:
             transitions = pkl.load(f)

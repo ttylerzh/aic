@@ -17,7 +17,8 @@ from rclpy.time import Time
 from std_msgs.msg import String
 from tf2_ros import TransformException
 
-from aic_serl.adapters import CartesianVelocityActionAdapter, ObservationAdapter
+from aic_serl.adapters import CartesianVelocityActionAdapter
+from aic_serl.configs import make_cable_insertion_observation_adapter
 from aic_serl.demos import (
     GroundTruthCableInsertionExpert,
     GroundTruthExpertConfig,
@@ -30,7 +31,7 @@ class CheatCodeDemoRecorderPolicy(Policy):
 
     def __init__(self, parent_node):
         super().__init__(parent_node)
-        self.observation_adapter = ObservationAdapter()
+        self.observation_adapter = make_cable_insertion_observation_adapter()
         self.action_adapter = CartesianVelocityActionAdapter()
         self.output_dir = Path(
             _ros_param(

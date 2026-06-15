@@ -1,4 +1,6 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from aic_serl.adapters import ImageCrop, ObservationAdapter, SerlObservationSpec
 
 
 @dataclass(frozen=True)
@@ -6,6 +8,18 @@ class CableInsertionTrainConfig:
     """First-pass HIL-SERL configuration for the AIC cable insertion task."""
 
     image_keys: tuple[str, ...] = ("left", "center", "right")
+    image_shape: tuple[int, int, int] = (128, 128, 3)
+    # Optional source-image crops before resizing to image_shape.
+    # Format per camera: (y0, y1, x0, x1) in original image pixel coordinates.
+    # Leave empty to use full-frame resize.
+    image_crops: dict[str, tuple[int, int, int, int]] = field(
+        default_factory=lambda: {
+        # format: (y0, y1, x0, x1)
+        "center": (250, 850, 300, 900),
+        "left": (250, 850, 300, 900),
+        "right": (250, 850, 300, 900),
+        }
+    )
     proprio_keys: tuple[str, ...] = (
         "tcp_pose",
         "tcp_vel",
@@ -27,3 +41,27 @@ class CableInsertionTrainConfig:
     encoder_type: str = "resnet-pretrained"
     load_pretrained_encoder: bool = False
     setup_mode: str = "single-arm-fixed-gripper"
+
+
+def make_cable_insertion_observation_spec(
+    config: CableInsertionTrainConfig | None = None,
+) -> SerlObservationSpec:
+    config = config or CableInsertionTrainConfig()
+    return SerlObservationSpec(
+        image_keys=config.image_keys,
+        image_shape=config.image_shape,
+        state_keys=config.proprio_keys,
+    )
+
+
+def make_cable_insertion_observation_adapter(
+    config: CableInsertionTrainConfig | None = None,
+) -> ObservationAdapter:
+    config = config or CableInsertionTrainConfig()
+    return ObservationAdapter(
+        spec=make_cable_insertion_observation_spec(config),
+        image_crops={
+            key: ImageCrop(y0=crop[0], y1=crop[1], x0=crop[2], x1=crop[3])
+            for key, crop in config.image_crops.items()
+        },
+    )

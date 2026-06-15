@@ -79,6 +79,7 @@ setup(
         "console_scripts": [
             "train_rlpd_aic = aic_serl.training.train_rlpd_aic:main",
             "view_demo_aic = aic_serl.demos.demo_viewer:main",
+            "preview_image_crop_aic = aic_serl.demos.image_crop_preview:main",
         ],
     },
 )

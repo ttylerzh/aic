@@ -1,7 +1,10 @@
 import gymnasium as gym
 import numpy as np
 
-from aic_serl.adapters import SerlObservationSpec
+from aic_serl.configs import (
+    CableInsertionTrainConfig,
+    make_cable_insertion_observation_spec,
+)
 
 
 class FakeAICEnv(gym.Env):
@@ -9,9 +12,9 @@ class FakeAICEnv(gym.Env):
 
     metadata = {"render_modes": []}
 
-    def __init__(self):
+    def __init__(self, config: CableInsertionTrainConfig | None = None):
         super().__init__()
-        spec = SerlObservationSpec()
+        spec = make_cable_insertion_observation_spec(config)
         self.action_space = gym.spaces.Box(
             low=-1.0, high=1.0, shape=(3,), dtype=np.float32
         )
