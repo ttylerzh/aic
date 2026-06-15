@@ -1,0 +1,596 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from aic_serl.demos.ground_truth_expert import (
+    _geometry_quat_to_wxyz,
+    _quat_to_matrix,
+)
+
+
+@dataclass(frozen=True)
+class AutoExpertInterventionConfig:
+    """Rule thresholds for automatic online expert takeovers."""
+
+    enabled: bool = True
+    force_threshold: float = 0.0
+    force_delta_threshold: float = 8.0
+    force_baseline_steps: int = 8
+    no_z_progress_steps: int = 8
+    min_z_progress: float = 0.0002
+    min_z_action: float = 0.2
+    timeout_step: int = 80
+    takeover_steps: int = 8
+    min_expert_action_norm: float = 0.15
+    escape_enabled: bool = True
+    escape_distance: float = 0.04
+    escape_z_offset: float = 0.015
+    escape_tolerance: float = 0.006
+    escape_max_steps: int = 24
+    retract_steps: int = 8
+    retract_action: float = 0.35
+    lift_z_offset: float = 0.08
+    lift_min_raise: float = 0.06
+    lift_tolerance: float = 0.005
+    lift_max_steps: int = 40
+    lift_action: float = 0.7
+    align_steps: int = 12
+
+
+class AutoExpertIntervention:
+    """Replaces risky/stalled policy actions with ground-truth expert actions."""
+
+    TCP_Z_INDEX = 2
+    TCP_FORCE_SLICE = slice(12, 15)
+
+    def __init__(
+        self,
+        *,
+        expert,
+        config: AutoExpertInterventionConfig | None = None,
+        action_dim: int = 3,
+    ):
+        self.expert = expert
+        self.config = config or AutoExpertInterventionConfig()
+        self.action_dim = action_dim
+        self._last_tcp_z: float | None = None
+        self._last_z_action = 0.0
+        self._no_z_progress_count = 0
+        self._takeover_steps_remaining = 0
+        self._retract_steps_remaining = 0
+        self._recovery_phase = ""
+        self._recovery_phase_steps_remaining = 0
+        self._last_reason = ""
+        self._force_baseline: np.ndarray | None = None
+        self._force_baseline_count = 0
+        self._escape_target_tcp_xyz: np.ndarray | None = None
+        self._lift_target_tcp_z: float | None = None
+
+    def maybe_replace(
+        self,
+        *,
+        obs: dict,
+        action: np.ndarray,
+        step: int,
+        success: bool = False,
+    ) -> tuple[np.ndarray, bool, dict[str, Any]]:
+        """Return either the policy action or an expert action.
+
+        The rules are evaluated on the pre-step observation and policy action.
+        If a rule fires, a short expert burst is used so the intervention has
+        enough duration to produce a meaningful transition sequence.
+        """
+
+        policy_action = np.asarray(action, dtype=np.float32).reshape(-1)
+        info = self._measure(obs=obs, action=policy_action)
+        info["auto_intervention_enabled"] = bool(self.config.enabled)
+        if not self.config.enabled or success:
+            self._update_progress_counter(info)
+            return policy_action, False, info
+
+        already_intervening = (
+            self._takeover_steps_remaining > 0
+            or self._retract_steps_remaining > 0
+            or bool(self._recovery_phase)
+        )
+        if already_intervening:
+            self._update_progress_counter(info)
+            info["no_z_progress_count"] = int(self._no_z_progress_count)
+            reason = ""
+        else:
+            reason = self._trigger_reason(info=info, step=step, success=success)
+        if reason:
+            self._last_reason = reason
+            self._takeover_steps_remaining = max(int(self.config.takeover_steps), 1)
+            if self._needs_retraction(reason):
+                self._start_lift_recovery()
+
+        if (
+            self._takeover_steps_remaining <= 0
+            and self._retract_steps_remaining <= 0
+            and not self._recovery_phase
+        ):
+            return policy_action, False, info
+
+        if self._recovery_phase:
+            expert_action, expert_info = self._sample_recovery_action()
+        elif self._retract_steps_remaining > 0:
+            expert_action, expert_info = self._sample_retract_action()
+            self._retract_steps_remaining -= 1
+        else:
+            expert_action, expert_info = self._sample_expert_action()
+            if expert_action is None:
+                info.update(expert_info)
+                return policy_action, False, info
+            self._takeover_steps_remaining -= 1
+
+        info.update(expert_info)
+        info.update(
+            {
+                "auto_intervention": True,
+                "auto_intervention_reason": self._last_reason,
+                "auto_intervention_steps_remaining": int(
+                    self._takeover_steps_remaining
+                ),
+                "auto_intervention_retract_steps_remaining": int(
+                    self._retract_steps_remaining
+                ),
+                "auto_intervention_recovery_phase": self._recovery_phase,
+                "auto_intervention_recovery_phase_steps_remaining": int(
+                    self._recovery_phase_steps_remaining
+                ),
+                "policy_action": policy_action.astype(np.float32, copy=True),
+            }
+        )
+        return expert_action, True, info
+
+    def _measure(self, *, obs: dict, action: np.ndarray) -> dict[str, Any]:
+        state = np.asarray(obs.get("state", []), dtype=np.float32).reshape(-1)
+        tcp_z = _safe_float(state, self.TCP_Z_INDEX)
+        force_norm = 0.0
+        force_xyz = np.zeros(3, dtype=np.float32)
+        if state.shape[0] >= self.TCP_FORCE_SLICE.stop:
+            force_xyz = state[self.TCP_FORCE_SLICE].astype(np.float32, copy=True)
+            force_norm = float(np.linalg.norm(force_xyz))
+
+        force_delta_norm = None
+        if self._force_baseline is not None:
+            force_delta_norm = float(np.linalg.norm(force_xyz - self._force_baseline))
+
+        z_action = float(action[2]) if action.shape[0] >= 3 else 0.0
+        z_delta = 0.0
+        if self._last_tcp_z is not None and tcp_z is not None:
+            z_delta = float(tcp_z - self._last_tcp_z)
+
+        return {
+            "tcp_z": tcp_z,
+            "force_xyz": force_xyz.tolist(),
+            "force_norm": force_norm,
+            "force_delta_norm": force_delta_norm,
+            "force_baseline_norm": (
+                None
+                if self._force_baseline is None
+                else float(np.linalg.norm(self._force_baseline))
+            ),
+            "force_baseline_count": int(self._force_baseline_count),
+            "force_baseline_ready": self._force_baseline_ready(),
+            "z_action": z_action,
+            "last_z_action": float(self._last_z_action),
+            "z_delta": z_delta,
+            "no_z_progress_count": int(self._no_z_progress_count),
+        }
+
+    def _trigger_reason(
+        self,
+        *,
+        info: dict[str, Any],
+        step: int,
+        success: bool,
+    ) -> str:
+        self._update_force_baseline(info)
+        self._update_progress_counter(info)
+        info["no_z_progress_count"] = int(self._no_z_progress_count)
+
+        if (
+            self.config.force_delta_threshold > 0.0
+            and self._force_baseline_ready()
+            and info["force_delta_norm"] is not None
+            and info["force_delta_norm"] >= self.config.force_delta_threshold
+        ):
+            return "force_delta_threshold"
+
+        if (
+            self.config.force_threshold > 0.0
+            and self._force_baseline_ready()
+            and info["force_norm"] >= self.config.force_threshold
+        ):
+            return "force_threshold"
+
+        if (
+            self.config.no_z_progress_steps > 0
+            and self._no_z_progress_count >= self.config.no_z_progress_steps
+        ):
+            return "no_z_progress"
+
+        if (
+            self.config.timeout_step > 0
+            and step + 1 >= self.config.timeout_step
+            and not success
+        ):
+            return "timeout_without_success"
+
+        return ""
+
+    def _update_force_baseline(self, info: dict[str, Any]) -> None:
+        if self.config.force_baseline_steps <= 0 or self._force_baseline_ready():
+            return
+
+        force_xyz = np.asarray(info.get("force_xyz", []), dtype=np.float32)
+        if force_xyz.shape != (3,) or not np.all(np.isfinite(force_xyz)):
+            return
+
+        if self._force_baseline is None:
+            self._force_baseline = np.zeros(3, dtype=np.float32)
+        count = float(self._force_baseline_count)
+        self._force_baseline = (
+            self._force_baseline * count + force_xyz
+        ) / (count + 1.0)
+        self._force_baseline_count += 1
+
+        info["force_delta_norm"] = float(np.linalg.norm(force_xyz - self._force_baseline))
+        info["force_baseline_norm"] = float(np.linalg.norm(self._force_baseline))
+        info["force_baseline_count"] = int(self._force_baseline_count)
+        info["force_baseline_ready"] = self._force_baseline_ready()
+
+    def _force_baseline_ready(self) -> bool:
+        return self._force_baseline_count >= max(
+            int(self.config.force_baseline_steps),
+            0,
+        )
+
+    def _update_progress_counter(self, info: dict[str, Any]) -> None:
+        tcp_z = info.get("tcp_z")
+        last_z_action = float(info.get("last_z_action", 0.0))
+        z_delta = float(info.get("z_delta", 0.0))
+
+        should_track = (
+            tcp_z is not None
+            and self._last_tcp_z is not None
+            and abs(last_z_action) >= self.config.min_z_action
+        )
+        if should_track and abs(z_delta) < self.config.min_z_progress:
+            self._no_z_progress_count += 1
+        else:
+            self._no_z_progress_count = 0
+
+        if tcp_z is not None:
+            self._last_tcp_z = float(tcp_z)
+        self._last_z_action = float(info.get("z_action", 0.0))
+
+    def _sample_expert_action(self) -> tuple[np.ndarray | None, dict[str, Any]]:
+        try:
+            action, expert_info = self.expert.sample_insertion_action()
+        except Exception as exc:
+            return None, {
+                "auto_intervention": False,
+                "auto_intervention_error": str(exc),
+                "auto_intervention_reason": self._last_reason,
+            }
+
+        action = np.asarray(action, dtype=np.float32).reshape(-1)[: self.action_dim]
+        action = self._ensure_visible_expert_action(action)
+        return np.clip(action, -1.0, 1.0), {
+            "auto_intervention_expert": expert_info.get("expert", "ground_truth"),
+            "auto_intervention_phase": "expert",
+            "auto_intervention_expert_info": expert_info,
+            "auto_intervention_action": action.astype(np.float32, copy=True),
+        }
+
+    def _sample_retract_action(self) -> tuple[np.ndarray, dict[str, Any]]:
+        action = self._base_up_retract_action()
+        return action, {
+            "auto_intervention_expert": "rule_based_retract",
+            "auto_intervention_phase": "retract",
+            "auto_intervention_action": action.astype(np.float32, copy=True),
+        }
+
+    def _base_up_retract_action(self) -> np.ndarray:
+        return self._base_up_action(self.config.retract_action)
+
+    def _base_up_action(self, normalized_action: float) -> np.ndarray:
+        return self._base_xyz_action([0.0, 0.0, normalized_action])
+
+    def _base_error_action(self, linear_error_base: np.ndarray) -> np.ndarray:
+        action_adapter = getattr(self.expert, "action_adapter", None)
+        linear_scale = max(float(getattr(action_adapter, "linear_scale", 1.0)), 1e-6)
+        return self._base_xyz_action(np.asarray(linear_error_base) / linear_scale)
+
+    def _base_xyz_action(self, normalized_base_action) -> np.ndarray:
+        action = np.zeros(self.action_dim, dtype=np.float32)
+        if action.size < 3:
+            return action
+
+        base_action = np.asarray(normalized_base_action, dtype=np.float64).reshape(-1)[:3]
+        if base_action.shape[0] != 3:
+            return action
+        base_action = np.clip(base_action, -1.0, 1.0)
+        action_adapter = getattr(self.expert, "action_adapter", None)
+        frame_id = getattr(action_adapter, "frame_id", "")
+        if frame_id == "gripper/tcp":
+            try:
+                gripper_tf = self.expert._lookup_transform(
+                    "base_link",
+                    "gripper/tcp",
+                ).transform
+                q_gripper = _geometry_quat_to_wxyz(gripper_tf.rotation)
+                rotation_base_from_tcp = _quat_to_matrix(q_gripper)
+                base_action = rotation_base_from_tcp.T @ base_action
+            except Exception:
+                pass
+
+        action[:3] = np.clip(base_action, -1.0, 1.0).astype(np.float32)
+        return action
+
+    def _start_lift_recovery(self) -> None:
+        if (
+            self.config.escape_enabled
+            and self.config.escape_distance > 0.0
+            and self.config.escape_max_steps > 0
+        ):
+            self._start_escape_phase()
+            return
+        self._start_lift_phase()
+
+    def _start_escape_phase(self) -> None:
+        self._recovery_phase = "escape"
+        self._recovery_phase_steps_remaining = max(
+            int(self.config.escape_max_steps),
+            1,
+        )
+        self._escape_target_tcp_xyz = None
+        self._lift_target_tcp_z = None
+
+    def _start_lift_phase(self) -> None:
+        self._recovery_phase = "lift"
+        self._recovery_phase_steps_remaining = max(
+            int(self.config.lift_max_steps),
+            1,
+        )
+        self._lift_target_tcp_z = None
+
+    def _sample_recovery_action(self) -> tuple[np.ndarray, dict[str, Any]]:
+        if self._recovery_phase == "escape":
+            action, info = self._sample_escape_action()
+            self._recovery_phase_steps_remaining -= 1
+            if info.get("auto_intervention_escape_done", False):
+                self._start_lift_phase()
+            elif self._recovery_phase_steps_remaining <= 0:
+                info["auto_intervention_escape_timed_out"] = True
+                self._start_lift_phase()
+            return action, info
+
+        if self._recovery_phase == "lift":
+            action, info = self._sample_lift_action()
+            if info.get("auto_intervention_lift_done", False):
+                self._recovery_phase = "align"
+                self._recovery_phase_steps_remaining = max(
+                    int(self.config.align_steps),
+                    0,
+                )
+                return self._sample_recovery_action()
+            self._recovery_phase_steps_remaining -= 1
+            if self._recovery_phase_steps_remaining <= 0:
+                self._recovery_phase_steps_remaining = 1
+                info["auto_intervention_lift_timed_out"] = True
+            return action, info
+
+        if self._recovery_phase == "align":
+            action, info = self._sample_align_action()
+            self._recovery_phase_steps_remaining -= 1
+            if self._recovery_phase_steps_remaining <= 0:
+                self._recovery_phase = ""
+            return action, info
+
+        self._recovery_phase = ""
+        return self._sample_expert_action()
+
+    def _sample_escape_action(self) -> tuple[np.ndarray, dict[str, Any]]:
+        target_tcp_xyz = None
+        tcp_xyz = None
+        error_base = None
+        xy_error_norm = None
+        try:
+            target_tcp_xyz, tcp_xyz = self._target_tcp_xyz_away_from_port()
+            error_base = target_tcp_xyz - tcp_xyz
+            xy_error_norm = float(np.linalg.norm(error_base[:2]))
+        except Exception as exc:
+            action = self._base_up_action(0.0)
+            return action, {
+                "auto_intervention_expert": "rule_based_escape",
+                "auto_intervention_phase": "escape",
+                "auto_intervention_error": str(exc),
+                "auto_intervention_action": action.astype(np.float32, copy=True),
+            }
+
+        escape_done = (
+            xy_error_norm is not None
+            and xy_error_norm <= float(self.config.escape_tolerance)
+        )
+        if escape_done:
+            action = np.zeros(self.action_dim, dtype=np.float32)
+        else:
+            action = self._base_error_action(error_base)
+
+        return action, {
+            "auto_intervention_expert": "rule_based_escape",
+            "auto_intervention_phase": "escape",
+            "auto_intervention_motion_mode": "position_escape",
+            "auto_intervention_use_position_escape": bool(not escape_done),
+            "auto_intervention_target_tcp_xyz": (
+                None if target_tcp_xyz is None else target_tcp_xyz.tolist()
+            ),
+            "auto_intervention_tcp_xyz": None if tcp_xyz is None else tcp_xyz.tolist(),
+            "auto_intervention_escape_xy_error": xy_error_norm,
+            "auto_intervention_escape_done": bool(escape_done),
+            "auto_intervention_action": action.astype(np.float32, copy=True),
+        }
+
+    def _sample_lift_action(self) -> tuple[np.ndarray, dict[str, Any]]:
+        target_tcp_z = None
+        tcp_z = None
+        z_error = None
+        try:
+            port_clearance_target_tcp_z, tcp_z = self._target_tcp_z_above_port()
+            if self._lift_target_tcp_z is None:
+                self._lift_target_tcp_z = max(
+                    port_clearance_target_tcp_z,
+                    tcp_z + float(self.config.lift_min_raise),
+                )
+            target_tcp_z = self._lift_target_tcp_z
+            z_error = target_tcp_z - tcp_z
+        except Exception:
+            pass
+
+        lift_done = z_error is not None and z_error <= self.config.lift_tolerance
+        if lift_done:
+            action = np.zeros(self.action_dim, dtype=np.float32)
+        else:
+            action = self._base_up_action(self.config.lift_action)
+
+        return action, {
+            "auto_intervention_expert": "rule_based_lift",
+            "auto_intervention_phase": "lift",
+            "auto_intervention_motion_mode": "position_lift",
+            "auto_intervention_use_position_lift": bool(not lift_done),
+            "auto_intervention_target_tcp_z": target_tcp_z,
+            "auto_intervention_tcp_z": tcp_z,
+            "auto_intervention_lift_z_error": z_error,
+            "auto_intervention_lift_done": bool(lift_done),
+            "auto_intervention_action": action.astype(np.float32, copy=True),
+        }
+
+    def _sample_align_action(self) -> tuple[np.ndarray, dict[str, Any]]:
+        try:
+            action, expert_info = self.expert.sample_approach_action(0)
+        except Exception as exc:
+            action = self._base_up_action(0.0)
+            return action, {
+                "auto_intervention_expert": "rule_based_align",
+                "auto_intervention_phase": "align",
+                "auto_intervention_error": str(exc),
+                "auto_intervention_action": action.astype(np.float32, copy=True),
+            }
+
+        action = np.asarray(action, dtype=np.float32).reshape(-1)[: self.action_dim]
+        return np.clip(action, -1.0, 1.0), {
+            "auto_intervention_expert": "ground_truth_align_above_port",
+            "auto_intervention_phase": "align",
+            "auto_intervention_expert_info": expert_info,
+            "auto_intervention_action": action.astype(np.float32, copy=True),
+        }
+
+    def _target_tcp_xyz_away_from_port(self) -> tuple[np.ndarray, np.ndarray]:
+        port_tf = self.expert._lookup_transform(
+            "base_link",
+            self.expert.port_frame,
+        ).transform
+        plug_tf = self.expert._lookup_transform(
+            "base_link",
+            self.expert.cable_tip_frame,
+        ).transform
+        gripper_tf = self.expert._lookup_transform(
+            "base_link",
+            "gripper/tcp",
+        ).transform
+
+        tcp_xyz = np.array(
+            [
+                gripper_tf.translation.x,
+                gripper_tf.translation.y,
+                gripper_tf.translation.z,
+            ],
+            dtype=np.float64,
+        )
+        if self._escape_target_tcp_xyz is not None:
+            return self._escape_target_tcp_xyz, tcp_xyz
+
+        port_xy = np.array(
+            [port_tf.translation.x, port_tf.translation.y],
+            dtype=np.float64,
+        )
+        plug_xy = np.array(
+            [plug_tf.translation.x, plug_tf.translation.y],
+            dtype=np.float64,
+        )
+        tcp_xy = tcp_xyz[:2]
+        away_xy = plug_xy - port_xy
+        if np.linalg.norm(away_xy) < 1e-5:
+            away_xy = tcp_xy - port_xy
+        if np.linalg.norm(away_xy) < 1e-5:
+            away_xy = np.array([1.0, 0.0], dtype=np.float64)
+        away_xy = away_xy / max(float(np.linalg.norm(away_xy)), 1e-6)
+
+        target_tcp_xyz = tcp_xyz.copy()
+        target_tcp_xyz[:2] += away_xy * float(self.config.escape_distance)
+        target_tcp_xyz[2] += float(self.config.escape_z_offset)
+        self._escape_target_tcp_xyz = target_tcp_xyz
+        return target_tcp_xyz, tcp_xyz
+
+    def _target_tcp_z_above_port(self) -> tuple[float, float]:
+        port_tf = self.expert._lookup_transform(
+            "base_link",
+            self.expert.port_frame,
+        ).transform
+        plug_tf = self.expert._lookup_transform(
+            "base_link",
+            self.expert.cable_tip_frame,
+        ).transform
+        gripper_tf = self.expert._lookup_transform(
+            "base_link",
+            "gripper/tcp",
+        ).transform
+
+        port_z = float(port_tf.translation.z)
+        plug_z = float(plug_tf.translation.z)
+        tcp_z = float(gripper_tf.translation.z)
+        plug_tip_tcp_offset_z = tcp_z - plug_z
+        target_tcp_z = (
+            port_z
+            + float(self.config.lift_z_offset)
+            + plug_tip_tcp_offset_z
+        )
+        return target_tcp_z, tcp_z
+
+    @staticmethod
+    def _needs_retraction(reason: str) -> bool:
+        return reason in {"force_threshold", "force_delta_threshold", "no_z_progress"}
+
+    def _ensure_visible_expert_action(self, action: np.ndarray) -> np.ndarray:
+        action = np.asarray(action, dtype=np.float32).reshape(-1).copy()
+        min_norm = float(self.config.min_expert_action_norm)
+        if min_norm <= 0.0 or action.size == 0:
+            return action
+
+        action_norm = float(np.linalg.norm(action))
+        if action_norm >= min_norm:
+            return action
+
+        if action.size >= 3:
+            z_sign = -1.0 if action[2] <= 0.0 else 1.0
+            action[2] = z_sign * max(abs(float(action[2])), min_norm)
+        else:
+            action_norm = max(action_norm, 1e-6)
+            action *= min_norm / action_norm
+        return action
+
+
+def _safe_float(values: np.ndarray, index: int) -> float | None:
+    if values.shape[0] <= index:
+        return None
+    value = float(values[index])
+    if not np.isfinite(value):
+        return None
+    return value

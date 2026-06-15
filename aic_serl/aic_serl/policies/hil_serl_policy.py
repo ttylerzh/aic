@@ -1,5 +1,7 @@
 import os
 
+import numpy as np
+from aic_control_interfaces.msg import MotionUpdate, TrajectoryGenerationMode
 from aic_model.policy import (
     GetObservationCallback,
     MoveRobotCallback,
@@ -7,13 +9,18 @@ from aic_model.policy import (
     SendFeedbackCallback,
 )
 from aic_task_interfaces.msg import Task
-from std_msgs.msg import String
+from geometry_msgs.msg import Pose, Vector3, Wrench
+from std_msgs.msg import Header, String
 
 from aic_serl.adapters import CartesianVelocityActionAdapter
-from aic_serl.configs import make_cable_insertion_observation_adapter
+from aic_serl.configs import (
+    CableInsertionTrainConfig,
+    make_cable_insertion_observation_adapter,
+)
 from aic_serl.demos import GroundTruthCableInsertionExpert, GroundTruthExpertConfig
 from aic_serl.demos.transition_recorder import make_hilserl_transition
 from aic_serl.envs import AICRosGymEnv, AICRosGymEnvConfig
+from aic_serl.intervention import AutoExpertIntervention, AutoExpertInterventionConfig
 from aic_serl.policies.serl_policy_backend import HilSerlPolicyBackend
 
 
@@ -22,9 +29,14 @@ class HilSerlPolicy(Policy):
 
     def __init__(self, parent_node):
         super().__init__(parent_node)
-        self.observation_adapter = make_cable_insertion_observation_adapter()
+        self.train_config = CableInsertionTrainConfig()
+        self.observation_adapter = make_cable_insertion_observation_adapter(
+            self.train_config
+        )
         self.action_adapter = CartesianVelocityActionAdapter()
-        self.backend = HilSerlPolicyBackend.from_environment(action_dim=3)
+        self.backend = HilSerlPolicyBackend.from_environment(
+            action_dim=self.train_config.action_dim
+        )
         self.backend.load(self.get_logger())
         self.max_episode_steps = max(
             int(
@@ -79,6 +91,238 @@ class HilSerlPolicy(Policy):
                 parent_node,
                 "hilserl_approach_initial_z_offset",
                 _env_float("AIC_SERL_APPROACH_INITIAL_Z_OFFSET", 0.2),
+            )
+        )
+        self.auto_intervention_config = AutoExpertInterventionConfig(
+            enabled=_as_bool(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_enabled",
+                    self.train_config.auto_intervention_enabled,
+                )
+            ),
+            force_threshold=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_force_threshold",
+                    self.train_config.auto_intervention_force_threshold,
+                )
+            ),
+            force_delta_threshold=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_force_delta_threshold",
+                    self.train_config.auto_intervention_force_delta_threshold,
+                )
+            ),
+            force_baseline_steps=max(
+                int(
+                    _ros_param(
+                        parent_node,
+                        "hilserl_auto_intervention_force_baseline_steps",
+                        self.train_config.auto_intervention_force_baseline_steps,
+                    )
+                ),
+                0,
+            ),
+            no_z_progress_steps=max(
+                int(
+                    _ros_param(
+                        parent_node,
+                        "hilserl_auto_intervention_no_z_progress_steps",
+                        self.train_config.auto_intervention_no_z_progress_steps,
+                    )
+                ),
+                0,
+            ),
+            min_z_progress=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_min_z_progress",
+                    self.train_config.auto_intervention_min_z_progress,
+                )
+            ),
+            min_z_action=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_min_z_action",
+                    self.train_config.auto_intervention_min_z_action,
+                )
+            ),
+            timeout_step=max(
+                int(
+                    _ros_param(
+                        parent_node,
+                        "hilserl_auto_intervention_timeout_step",
+                        self.train_config.auto_intervention_timeout_step,
+                    )
+                ),
+                0,
+            ),
+            takeover_steps=max(
+                int(
+                    _ros_param(
+                        parent_node,
+                        "hilserl_auto_intervention_takeover_steps",
+                        self.train_config.auto_intervention_takeover_steps,
+                    )
+                ),
+                1,
+            ),
+            min_expert_action_norm=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_min_expert_action_norm",
+                    self.train_config.auto_intervention_min_expert_action_norm,
+                )
+            ),
+            escape_enabled=_as_bool(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_escape_enabled",
+                    self.train_config.auto_intervention_escape_enabled,
+                )
+            ),
+            escape_distance=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_escape_distance",
+                    self.train_config.auto_intervention_escape_distance,
+                )
+            ),
+            escape_z_offset=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_escape_z_offset",
+                    self.train_config.auto_intervention_escape_z_offset,
+                )
+            ),
+            escape_tolerance=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_escape_tolerance",
+                    self.train_config.auto_intervention_escape_tolerance,
+                )
+            ),
+            escape_max_steps=max(
+                int(
+                    _ros_param(
+                        parent_node,
+                        "hilserl_auto_intervention_escape_max_steps",
+                        self.train_config.auto_intervention_escape_max_steps,
+                    )
+                ),
+                0,
+            ),
+            retract_steps=max(
+                int(
+                    _ros_param(
+                        parent_node,
+                        "hilserl_auto_intervention_retract_steps",
+                        self.train_config.auto_intervention_retract_steps,
+                    )
+                ),
+                0,
+            ),
+            retract_action=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_retract_action",
+                    self.train_config.auto_intervention_retract_action,
+                )
+            ),
+            lift_z_offset=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_lift_z_offset",
+                    self.train_config.auto_intervention_lift_z_offset,
+                )
+            ),
+            lift_min_raise=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_lift_min_raise",
+                    self.train_config.auto_intervention_lift_min_raise,
+                )
+            ),
+            lift_tolerance=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_lift_tolerance",
+                    self.train_config.auto_intervention_lift_tolerance,
+                )
+            ),
+            lift_max_steps=max(
+                int(
+                    _ros_param(
+                        parent_node,
+                        "hilserl_auto_intervention_lift_max_steps",
+                        self.train_config.auto_intervention_lift_max_steps,
+                    )
+                ),
+                1,
+            ),
+            lift_action=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_lift_action",
+                    self.train_config.auto_intervention_lift_action,
+                )
+            ),
+            align_steps=max(
+                int(
+                    _ros_param(
+                        parent_node,
+                        "hilserl_auto_intervention_align_steps",
+                        self.train_config.auto_intervention_align_steps,
+                    )
+                ),
+                0,
+            ),
+        )
+        self.auto_intervention_lift_position_stiffness = _as_float_tuple(
+            _ros_param(
+                parent_node,
+                "hilserl_auto_intervention_lift_position_stiffness",
+                list(self.train_config.auto_intervention_lift_position_stiffness),
+            ),
+            expected_len=6,
+        )
+        self.auto_intervention_lift_position_damping = _as_float_tuple(
+            _ros_param(
+                parent_node,
+                "hilserl_auto_intervention_lift_position_damping",
+                list(self.train_config.auto_intervention_lift_position_damping),
+            ),
+            expected_len=6,
+        )
+        self.auto_intervention_lift_wrench_feedback_gains = _as_float_tuple(
+            _ros_param(
+                parent_node,
+                "hilserl_auto_intervention_lift_wrench_feedback_gains",
+                list(self.train_config.auto_intervention_lift_wrench_feedback_gains),
+            ),
+            expected_len=6,
+        )
+        self.auto_intervention_expert_linear_gain = float(
+            _ros_param(
+                parent_node,
+                "hilserl_auto_intervention_expert_linear_gain",
+                self.train_config.auto_intervention_expert_linear_gain,
+            )
+        )
+        self.auto_intervention_expert_z_step = float(
+            _ros_param(
+                parent_node,
+                "hilserl_auto_intervention_expert_z_step",
+                self.train_config.auto_intervention_expert_z_step,
+            )
+        )
+        self.auto_intervention_expert_min_z_offset = float(
+            _ros_param(
+                parent_node,
+                "hilserl_auto_intervention_expert_min_z_offset",
+                self.train_config.auto_intervention_expert_min_z_offset,
             )
         )
         self._insertion_event = ""
@@ -140,12 +384,58 @@ class HilSerlPolicy(Policy):
                 send_feedback(str(exc))
                 return False
 
+        intervention = self._make_auto_intervention(task)
+        if intervention is not None:
+            self.get_logger().info(
+                "Auto expert intervention enabled: "
+                f"force>={self.auto_intervention_config.force_threshold:.2f}, "
+                f"force_delta>={self.auto_intervention_config.force_delta_threshold:.2f}, "
+                f"force_baseline_steps={self.auto_intervention_config.force_baseline_steps}, "
+                f"escape={self.auto_intervention_config.escape_enabled}, "
+                f"escape_distance={self.auto_intervention_config.escape_distance:.3f}, "
+                f"no_z_progress_steps={self.auto_intervention_config.no_z_progress_steps}, "
+                f"timeout_step={self.auto_intervention_config.timeout_step}, "
+                f"takeover_steps={self.auto_intervention_config.takeover_steps}"
+            )
+
         task_success = False
+        intervention_count = 0
+        intervention_steps = 0
+        already_intervened = False
         for step in range(self.max_episode_steps):
             prev_obs = obs
-            action = self._sample_action(obs)
+            policy_action = self._sample_action(obs)
+            action = policy_action
+            intervened = False
+            intervention_info = {}
+            if intervention is not None:
+                action, intervened, intervention_info = intervention.maybe_replace(
+                    obs=obs,
+                    action=policy_action,
+                    step=step,
+                    success=self._task_succeeded(task),
+                )
+                if intervened:
+                    intervention_steps += 1
+                    if not already_intervened:
+                        intervention_count += 1
+                    already_intervened = True
+                else:
+                    already_intervened = False
+            motion_update_override = self._make_intervention_motion_update(
+                intervention_info
+            )
+            if intervened:
+                self._log_intervention_action(
+                    step=step,
+                    action=action,
+                    info=intervention_info,
+                )
             try:
-                obs, reward, terminated, truncated, info = env.step(action)
+                obs, reward, terminated, truncated, info = env.step(
+                    action,
+                    motion_update_override=motion_update_override,
+                )
             except Exception as exc:
                 self.get_logger().error(f"HIL-SERL step failed: {exc}")
                 send_feedback(f"HIL-SERL step failed: {exc}")
@@ -163,23 +453,26 @@ class HilSerlPolicy(Policy):
                 done=terminated or truncated,
                 info={
                     **info,
+                    **intervention_info,
                     "task_id": task.id,
                     "cheatcode_approach_enabled": bool(
                         self.use_cheatcode_approach and self.approach_steps > 0
                     ),
+                    "auto_intervention_enabled": bool(intervention is not None),
+                    "auto_intervention": bool(intervened),
                     "action_dim": int(action.shape[0]),
                     "truncated": bool(truncated),
                 },
             )
-            self.backend.insert_transition(transition)
+            self.backend.insert_transition(transition, intervention=intervened)
             task_success = bool(terminated and reward > 0.0)
             self.get_logger().info(
                 f"HIL-SERL step {step + 1}/{self.max_episode_steps}: "
-                f"reward={reward:.3f}"
+                f"reward={reward:.3f}, intervention={intervened}"
             )
             send_feedback(
                 f"HIL-SERL step {step + 1}/{self.max_episode_steps}: "
-                f"reward={reward:.3f}"
+                f"reward={reward:.3f}, intervention={intervened}"
             )
             if terminated or truncated:
                 break
@@ -190,6 +483,8 @@ class HilSerlPolicy(Policy):
                     "episode": {
                         "success": float(task_success),
                         "steps": step + 1,
+                        "intervention_count": int(intervention_count),
+                        "intervention_steps": int(intervention_steps),
                     }
                 }
             }
@@ -202,6 +497,187 @@ class HilSerlPolicy(Policy):
 
     def _sample_action(self, obs: dict):
         return self.backend.sample_action(obs)
+
+    def _make_auto_intervention(self, task: Task) -> AutoExpertIntervention | None:
+        if not self.auto_intervention_config.enabled:
+            return None
+        if not hasattr(self._parent_node, "_tf_buffer"):
+            self.get_logger().info(
+                "Auto expert intervention disabled: parent node has no TF buffer."
+            )
+            return None
+
+        expert = GroundTruthCableInsertionExpert(
+            tf_buffer=self._parent_node._tf_buffer,
+            task=task,
+            action_adapter=self.action_adapter,
+            config=GroundTruthExpertConfig(
+                approach_steps=0,
+                control_hz=self.control_hz,
+                initial_z_offset=self.auto_intervention_config.lift_z_offset,
+                min_z_offset=self.auto_intervention_expert_min_z_offset,
+                z_step=self.auto_intervention_expert_z_step,
+                linear_gain=self.auto_intervention_expert_linear_gain,
+            ),
+        )
+        for frame in expert.required_frames:
+            if not self._wait_for_tf("base_link", frame):
+                self.get_logger().info(
+                    f"Auto expert intervention disabled: missing TF frame {frame}."
+                )
+                return None
+
+        return AutoExpertIntervention(
+            expert=expert,
+            config=self.auto_intervention_config,
+            action_dim=self.train_config.action_dim,
+        )
+
+    def _make_intervention_motion_update(
+        self,
+        intervention_info: dict,
+    ) -> MotionUpdate | None:
+        if intervention_info.get("auto_intervention_use_position_escape", False):
+            return self._make_position_escape_motion_update(intervention_info)
+        if intervention_info.get("auto_intervention_use_position_lift", False):
+            return self._make_position_lift_motion_update(intervention_info)
+        return None
+
+    def _make_position_escape_motion_update(
+        self,
+        intervention_info: dict,
+    ) -> MotionUpdate | None:
+        target_tcp_xyz = intervention_info.get("auto_intervention_target_tcp_xyz")
+        if target_tcp_xyz is None:
+            intervention_info["auto_intervention_position_escape_active"] = False
+            return None
+
+        try:
+            gripper_tf = self._parent_node._tf_buffer.lookup_transform(
+                "base_link",
+                "gripper/tcp",
+                _tf_time(),
+            ).transform
+        except Exception as exc:
+            intervention_info["auto_intervention_position_escape_error"] = str(exc)
+            intervention_info["auto_intervention_position_escape_active"] = False
+            return None
+
+        pose = Pose()
+        pose.position.x = float(target_tcp_xyz[0])
+        pose.position.y = float(target_tcp_xyz[1])
+        pose.position.z = float(target_tcp_xyz[2])
+        pose.orientation = gripper_tf.rotation
+
+        motion_update = self._make_base_position_motion_update(pose)
+        intervention_info["auto_intervention_motion_mode"] = "position_escape"
+        intervention_info["auto_intervention_motion_frame_id"] = "base_link"
+        intervention_info["auto_intervention_position_escape_active"] = True
+        return motion_update
+
+    def _make_position_lift_motion_update(
+        self,
+        intervention_info: dict,
+    ) -> MotionUpdate | None:
+
+        target_tcp_z = intervention_info.get("auto_intervention_target_tcp_z")
+        if target_tcp_z is None:
+            intervention_info["auto_intervention_position_lift_active"] = False
+            return None
+
+        try:
+            gripper_tf = self._parent_node._tf_buffer.lookup_transform(
+                "base_link",
+                "gripper/tcp",
+                _tf_time(),
+            ).transform
+        except Exception as exc:
+            intervention_info["auto_intervention_position_lift_error"] = str(exc)
+            intervention_info["auto_intervention_position_lift_active"] = False
+            return None
+
+        pose = Pose()
+        pose.position.x = float(gripper_tf.translation.x)
+        pose.position.y = float(gripper_tf.translation.y)
+        pose.position.z = float(target_tcp_z)
+        pose.orientation = gripper_tf.rotation
+
+        motion_update = self._make_base_position_motion_update(pose)
+        intervention_info["auto_intervention_motion_mode"] = "position_lift"
+        intervention_info["auto_intervention_motion_frame_id"] = "base_link"
+        intervention_info["auto_intervention_position_lift_active"] = True
+        return motion_update
+
+    def _make_base_position_motion_update(self, pose: Pose) -> MotionUpdate:
+        motion_update = MotionUpdate(
+            header=Header(
+                frame_id="base_link",
+                stamp=self.get_clock().now().to_msg(),
+            ),
+            pose=pose,
+            target_stiffness=np.diag(
+                self.auto_intervention_lift_position_stiffness
+            ).flatten(),
+            target_damping=np.diag(
+                self.auto_intervention_lift_position_damping
+            ).flatten(),
+            feedforward_wrench_at_tip=Wrench(
+                force=Vector3(x=0.0, y=0.0, z=0.0),
+                torque=Vector3(x=0.0, y=0.0, z=0.0),
+            ),
+            wrench_feedback_gains_at_tip=list(
+                self.auto_intervention_lift_wrench_feedback_gains
+            ),
+            trajectory_generation_mode=TrajectoryGenerationMode(
+                mode=TrajectoryGenerationMode.MODE_POSITION,
+            ),
+        )
+        return motion_update
+
+    def _log_intervention_action(self, *, step: int, action, info: dict) -> None:
+        action_list = [float(x) for x in action.reshape(-1)]
+        reason = info.get("auto_intervention_reason", "<unknown>")
+        phase = info.get("auto_intervention_phase", "<unknown>")
+        motion_mode = info.get("auto_intervention_motion_mode")
+        force_norm = info.get("force_norm", float("nan"))
+        force_delta_norm = info.get("force_delta_norm")
+        force_baseline_norm = info.get("force_baseline_norm")
+        force_baseline_ready = info.get("force_baseline_ready")
+        z_delta = info.get("z_delta", float("nan"))
+        escape_error = info.get("auto_intervention_escape_xy_error")
+        escape_timed_out = info.get("auto_intervention_escape_timed_out")
+        position_escape_active = info.get("auto_intervention_position_escape_active")
+        lift_error = info.get("auto_intervention_lift_z_error")
+        lift_timed_out = info.get("auto_intervention_lift_timed_out")
+        position_lift_active = info.get("auto_intervention_position_lift_active")
+        force_text = ""
+        if force_delta_norm is not None:
+            force_text += f", force_delta_norm={float(force_delta_norm):.3f}"
+        if force_baseline_norm is not None:
+            force_text += f", force_baseline_norm={float(force_baseline_norm):.3f}"
+        if force_baseline_ready is not None:
+            force_text += f", force_baseline_ready={bool(force_baseline_ready)}"
+        lift_text = ""
+        if escape_error is not None:
+            lift_text += f", escape_xy_error={float(escape_error):.4f}"
+        if escape_timed_out is not None:
+            lift_text += f", escape_timed_out={bool(escape_timed_out)}"
+        if lift_error is not None:
+            lift_text += f", lift_z_error={float(lift_error):.4f}"
+        if lift_timed_out is not None:
+            lift_text += f", lift_timed_out={bool(lift_timed_out)}"
+        motion_text = ""
+        if motion_mode:
+            motion_text = f", motion_mode={motion_mode}"
+        if position_escape_active is not None:
+            motion_text += f", position_escape_active={bool(position_escape_active)}"
+        if position_lift_active is not None:
+            motion_text += f", position_lift_active={bool(position_lift_active)}"
+        self.get_logger().info(
+            f"Auto intervention step {step + 1}: reason={reason}, phase={phase}, "
+            f"action={action_list}, force_norm={force_norm:.3f}, "
+            f"z_delta={z_delta:.6f}{force_text}{lift_text}{motion_text}"
+        )
 
     def _run_cheatcode_approach(
         self,
@@ -335,6 +811,25 @@ def _as_bool(value) -> bool:
     if isinstance(value, str):
         return value.lower() in {"1", "true", "yes", "on"}
     return bool(value)
+
+
+def _as_float_tuple(value, *, expected_len: int) -> tuple[float, ...]:
+    if isinstance(value, str):
+        parts = [part.strip() for part in value.split(",") if part.strip()]
+        value = parts
+
+    result = tuple(float(item) for item in value)
+    if len(result) != expected_len:
+        raise ValueError(
+            f"Expected {expected_len} values, got {len(result)} from {value!r}"
+        )
+    return result
+
+
+def _tf_time():
+    from rclpy.time import Time
+
+    return Time()
 
 
 def _ros_param(parent_node, name: str, default):

@@ -14,10 +14,10 @@ class CableInsertionTrainConfig:
     # Leave empty to use full-frame resize.
     image_crops: dict[str, tuple[int, int, int, int]] = field(
         default_factory=lambda: {
-        # format: (y0, y1, x0, x1)
-        "center": (250, 850, 300, 900),
-        "left": (250, 850, 300, 900),
-        "right": (250, 850, 300, 900),
+            # format: (y0, y1, x0, x1)
+            "center": (250, 850, 300, 900),
+            "left": (250, 850, 300, 900),
+            "right": (250, 850, 300, 900),
         }
     )
     proprio_keys: tuple[str, ...] = (
@@ -41,6 +41,59 @@ class CableInsertionTrainConfig:
     encoder_type: str = "resnet-pretrained"
     load_pretrained_encoder: bool = False
     setup_mode: str = "single-arm-fixed-gripper"
+
+    # Rule-based online intervention. When a rule fires, the actor temporarily
+    # replaces policy actions with the ground-truth insertion expert.
+    auto_intervention_enabled: bool = True
+    auto_intervention_force_threshold: float = 0.0
+    auto_intervention_force_delta_threshold: float = 8.0
+    auto_intervention_force_baseline_steps: int = 8
+    auto_intervention_no_z_progress_steps: int = 8
+    auto_intervention_min_z_progress: float = 0.0002
+    auto_intervention_min_z_action: float = 0.2
+    auto_intervention_timeout_step: int = 80
+    auto_intervention_takeover_steps: int = 8
+    auto_intervention_expert_linear_gain: float = 4.0
+    auto_intervention_expert_z_step: float = 0.002
+    auto_intervention_expert_min_z_offset: float = -0.03
+    auto_intervention_min_expert_action_norm: float = 0.15
+    auto_intervention_escape_enabled: bool = True
+    auto_intervention_escape_distance: float = 0.04
+    auto_intervention_escape_z_offset: float = 0.015
+    auto_intervention_escape_tolerance: float = 0.006
+    auto_intervention_escape_max_steps: int = 24
+    auto_intervention_retract_steps: int = 8
+    auto_intervention_retract_action: float = 0.35
+    auto_intervention_lift_z_offset: float = 0.08
+    auto_intervention_lift_min_raise: float = 0.06
+    auto_intervention_lift_tolerance: float = 0.005
+    auto_intervention_lift_max_steps: int = 40
+    auto_intervention_lift_action: float = 0.7
+    auto_intervention_lift_position_stiffness: tuple[float, ...] = (
+        150.0,
+        150.0,
+        150.0,
+        150.0,
+        150.0,
+        150.0,
+    )
+    auto_intervention_lift_position_damping: tuple[float, ...] = (
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+    )
+    auto_intervention_lift_wrench_feedback_gains: tuple[float, ...] = (
+        0.5,
+        0.5,
+        0.5,
+        0.0,
+        0.0,
+        0.0,
+    )
+    auto_intervention_align_steps: int = 12
 
 
 def make_cable_insertion_observation_spec(

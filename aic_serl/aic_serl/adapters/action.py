@@ -22,20 +22,20 @@ class CartesianVelocityActionAdapter:
     angular_scale: float = 0.25
     frame_id: str = "gripper/tcp"
     stiffness: tuple[float, float, float, float, float, float] = (
-        85.0,
-        85.0,
-        85.0,
-        85.0,
-        85.0,
-        85.0,
+        150.0,
+        150.0,
+        150.0,
+        150.0,
+        150.0,
+        150.0,
     )
     damping: tuple[float, float, float, float, float, float] = (
-        75.0,
-        75.0,
-        75.0,
-        75.0,
-        75.0,
-        75.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
     )
 
     def to_motion_update(self, action: np.ndarray, clock: Clock) -> MotionUpdate:

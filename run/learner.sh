@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -e
-
-source "$(dirname "$0")/aic_serl_env.sh"
-
+export XLA_PYTHON_CLIENT_MEM_FRACTION=0.5
 HILSERL_SITE_PACKAGES="${PWD}/.pixi/envs/hilserl/lib/python3.12/site-packages"
 export LD_LIBRARY_PATH="${HILSERL_SITE_PACKAGES}/nvidia/cu13/lib:${HILSERL_SITE_PACKAGES}/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-}"
 

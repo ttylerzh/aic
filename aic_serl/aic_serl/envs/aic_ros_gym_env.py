@@ -101,11 +101,13 @@ class AICRosGymEnv(gym.Env):
         obs = self._read_serl_observation()
         return obs, {"episode_step": self._episode_steps}
 
-    def step(self, action):
+    def step(self, action, motion_update_override: MotionUpdate | None = None):
         self._episode_steps += 1
-        motion_update = self.action_adapter.to_motion_update(
-            action, self._get_clock()
-        )
+        motion_update = motion_update_override
+        if motion_update is None:
+            motion_update = self.action_adapter.to_motion_update(
+                action, self._get_clock()
+            )
         move_result = self._move_robot(motion_update)
         self._sleep_one_control_period()
 
@@ -113,6 +115,9 @@ class AICRosGymEnv(gym.Env):
         info = {
             "episode_step": self._episode_steps,
             "motion_update_sent": bool(move_result is not False),
+            "motion_update_frame_id": motion_update.header.frame_id,
+            "motion_update_mode": int(motion_update.trajectory_generation_mode.mode),
+            "motion_update_override": bool(motion_update_override is not None),
         }
         if self.success_fn is not None:
             info["success"] = bool(self.success_fn(obs, info))
