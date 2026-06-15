@@ -10,4 +10,5 @@ pixi run -e hilserl python -m aic_serl.training.train_rlpd_aic \
   --demo-path data/demos_0614 \
   --training-starts 100 \
   --batch-size 256 \
+  --wandb
   "$@"

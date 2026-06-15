@@ -25,6 +25,8 @@ class AutoExpertInterventionConfig:
     timeout_step: int = 80
     takeover_steps: int = 8
     min_expert_action_norm: float = 0.15
+    full_takeover_probability: float = 0.3
+    recover_z_offset: float = 0.2
     escape_enabled: bool = True
     escape_distance: float = 0.04
     escape_z_offset: float = 0.015
@@ -37,7 +39,10 @@ class AutoExpertInterventionConfig:
     lift_tolerance: float = 0.005
     lift_max_steps: int = 40
     lift_action: float = 0.7
-    align_steps: int = 12
+    align_steps: int = 24
+    align_tolerance: float = 0.006
+    full_insert_max_steps: int = 120
+    full_hold_steps: int = 8
 
 
 class AutoExpertIntervention:
@@ -59,15 +64,20 @@ class AutoExpertIntervention:
         self._last_tcp_z: float | None = None
         self._last_z_action = 0.0
         self._no_z_progress_count = 0
+        self._current_step = 0
+        self._next_timeout_step = max(int(self.config.timeout_step), 0)
         self._takeover_steps_remaining = 0
         self._retract_steps_remaining = 0
         self._recovery_phase = ""
         self._recovery_phase_steps_remaining = 0
+        self._takeover_mode = ""
         self._last_reason = ""
         self._force_baseline: np.ndarray | None = None
         self._force_baseline_count = 0
         self._escape_target_tcp_xyz: np.ndarray | None = None
         self._lift_target_tcp_z: float | None = None
+        self._insert_steps_remaining = 0
+        self._hold_steps_remaining = 0
 
     def maybe_replace(
         self,
@@ -85,6 +95,7 @@ class AutoExpertIntervention:
         """
 
         policy_action = np.asarray(action, dtype=np.float32).reshape(-1)
+        self._current_step = int(step)
         info = self._measure(obs=obs, action=policy_action)
         info["auto_intervention_enabled"] = bool(self.config.enabled)
         if not self.config.enabled or success:
@@ -104,9 +115,7 @@ class AutoExpertIntervention:
             reason = self._trigger_reason(info=info, step=step, success=success)
         if reason:
             self._last_reason = reason
-            self._takeover_steps_remaining = max(int(self.config.takeover_steps), 1)
-            if self._needs_retraction(reason):
-                self._start_lift_recovery()
+            self._start_takeover()
 
         if (
             self._takeover_steps_remaining <= 0
@@ -117,6 +126,9 @@ class AutoExpertIntervention:
 
         if self._recovery_phase:
             expert_action, expert_info = self._sample_recovery_action()
+            if expert_info.get("auto_intervention_skip_action", False):
+                info.update(expert_info)
+                return policy_action, False, info
         elif self._retract_steps_remaining > 0:
             expert_action, expert_info = self._sample_retract_action()
             self._retract_steps_remaining -= 1
@@ -132,6 +144,7 @@ class AutoExpertIntervention:
             {
                 "auto_intervention": True,
                 "auto_intervention_reason": self._last_reason,
+                "auto_intervention_takeover_mode": self._takeover_mode,
                 "auto_intervention_steps_remaining": int(
                     self._takeover_steps_remaining
                 ),
@@ -141,6 +154,12 @@ class AutoExpertIntervention:
                 "auto_intervention_recovery_phase": self._recovery_phase,
                 "auto_intervention_recovery_phase_steps_remaining": int(
                     self._recovery_phase_steps_remaining
+                ),
+                "auto_intervention_insert_steps_remaining": int(
+                    self._insert_steps_remaining
+                ),
+                "auto_intervention_hold_steps_remaining": int(
+                    self._hold_steps_remaining
                 ),
                 "policy_action": policy_action.astype(np.float32, copy=True),
             }
@@ -181,6 +200,7 @@ class AutoExpertIntervention:
             "last_z_action": float(self._last_z_action),
             "z_delta": z_delta,
             "no_z_progress_count": int(self._no_z_progress_count),
+            "next_timeout_step": int(self._next_timeout_step),
         }
 
     def _trigger_reason(
@@ -217,7 +237,7 @@ class AutoExpertIntervention:
 
         if (
             self.config.timeout_step > 0
-            and step + 1 >= self.config.timeout_step
+            and step + 1 >= self._next_timeout_step
             and not success
         ):
             return "timeout_without_success"
@@ -334,7 +354,30 @@ class AutoExpertIntervention:
         action[:3] = np.clip(base_action, -1.0, 1.0).astype(np.float32)
         return action
 
-    def _start_lift_recovery(self) -> None:
+    def _start_takeover(self) -> None:
+        self._reset_expert_for_takeover()
+        self._takeover_mode = self._sample_takeover_mode()
+        self._takeover_steps_remaining = max(int(self.config.takeover_steps), 1)
+        self._insert_steps_remaining = max(int(self.config.full_insert_max_steps), 0)
+        self._hold_steps_remaining = max(int(self.config.full_hold_steps), 0)
+        self._start_recovery_sequence()
+
+    def _reset_expert_for_takeover(self) -> None:
+        expert_config = getattr(self.expert, "config", None)
+        if hasattr(self.expert, "_z_offset") and expert_config is not None:
+            self.expert._z_offset = float(getattr(expert_config, "initial_z_offset", 0.0))
+        if hasattr(self.expert, "_tip_x_error_integrator"):
+            self.expert._tip_x_error_integrator = 0.0
+        if hasattr(self.expert, "_tip_y_error_integrator"):
+            self.expert._tip_y_error_integrator = 0.0
+
+    def _sample_takeover_mode(self) -> str:
+        full_probability = float(np.clip(self.config.full_takeover_probability, 0.0, 1.0))
+        if np.random.random() < full_probability:
+            return "full"
+        return "recover"
+
+    def _start_recovery_sequence(self) -> None:
         if (
             self.config.escape_enabled
             and self.config.escape_distance > 0.0
@@ -342,7 +385,7 @@ class AutoExpertIntervention:
         ):
             self._start_escape_phase()
             return
-        self._start_lift_phase()
+        self._start_align_phase()
 
     def _start_escape_phase(self) -> None:
         self._recovery_phase = "escape"
@@ -352,6 +395,10 @@ class AutoExpertIntervention:
         )
         self._escape_target_tcp_xyz = None
         self._lift_target_tcp_z = None
+        if self.config.timeout_step > 0:
+            self._next_timeout_step = (
+                int(self._current_step) + 1 + int(self.config.timeout_step)
+            )
 
     def _start_lift_phase(self) -> None:
         self._recovery_phase = "lift"
@@ -361,25 +408,29 @@ class AutoExpertIntervention:
         )
         self._lift_target_tcp_z = None
 
+    def _start_align_phase(self) -> None:
+        self._recovery_phase = "align"
+        self._recovery_phase_steps_remaining = max(
+            int(self.config.align_steps),
+            1,
+        )
+
     def _sample_recovery_action(self) -> tuple[np.ndarray, dict[str, Any]]:
         if self._recovery_phase == "escape":
             action, info = self._sample_escape_action()
             self._recovery_phase_steps_remaining -= 1
             if info.get("auto_intervention_escape_done", False):
-                self._start_lift_phase()
+                self._start_align_phase()
+                return self._sample_recovery_action()
             elif self._recovery_phase_steps_remaining <= 0:
                 info["auto_intervention_escape_timed_out"] = True
-                self._start_lift_phase()
+                self._start_align_phase()
             return action, info
 
         if self._recovery_phase == "lift":
             action, info = self._sample_lift_action()
             if info.get("auto_intervention_lift_done", False):
-                self._recovery_phase = "align"
-                self._recovery_phase_steps_remaining = max(
-                    int(self.config.align_steps),
-                    0,
-                )
+                self._start_align_phase()
                 return self._sample_recovery_action()
             self._recovery_phase_steps_remaining -= 1
             if self._recovery_phase_steps_remaining <= 0:
@@ -390,8 +441,36 @@ class AutoExpertIntervention:
         if self._recovery_phase == "align":
             action, info = self._sample_align_action()
             self._recovery_phase_steps_remaining -= 1
-            if self._recovery_phase_steps_remaining <= 0:
-                self._recovery_phase = ""
+            if info.get("auto_intervention_align_done", False):
+                if self._takeover_mode == "full":
+                    self._start_insert_phase()
+                    return self._sample_recovery_action()
+                else:
+                    self._finish_takeover()
+                    info["auto_intervention_skip_action"] = True
+            elif self._recovery_phase_steps_remaining <= 0:
+                info["auto_intervention_align_timed_out"] = True
+                if self._takeover_mode == "full":
+                    self._start_insert_phase()
+                else:
+                    self._finish_takeover()
+            return action, info
+
+        if self._recovery_phase == "insert":
+            action, info = self._sample_insert_action()
+            self._insert_steps_remaining -= 1
+            if (
+                self._insert_steps_remaining <= 0
+                or info.get("auto_intervention_finished_descent", False)
+            ):
+                self._start_hold_phase()
+            return action, info
+
+        if self._recovery_phase == "hold":
+            action, info = self._sample_hold_action()
+            self._hold_steps_remaining -= 1
+            if self._hold_steps_remaining <= 0:
+                self._finish_takeover()
             return action, info
 
         self._recovery_phase = ""
@@ -474,7 +553,9 @@ class AutoExpertIntervention:
 
     def _sample_align_action(self) -> tuple[np.ndarray, dict[str, Any]]:
         try:
-            action, expert_info = self.expert.sample_approach_action(0)
+            target_tcp_xyz, tcp_xyz = self._target_tcp_xyz_above_port()
+            error_base = target_tcp_xyz - tcp_xyz
+            position_error = float(np.linalg.norm(error_base))
         except Exception as exc:
             action = self._base_up_action(0.0)
             return action, {
@@ -484,13 +565,73 @@ class AutoExpertIntervention:
                 "auto_intervention_action": action.astype(np.float32, copy=True),
             }
 
-        action = np.asarray(action, dtype=np.float32).reshape(-1)[: self.action_dim]
+        align_done = position_error <= float(self.config.align_tolerance)
+        if align_done:
+            action = np.zeros(self.action_dim, dtype=np.float32)
+        else:
+            action = self._base_error_action(error_base)
+
         return np.clip(action, -1.0, 1.0), {
             "auto_intervention_expert": "ground_truth_align_above_port",
             "auto_intervention_phase": "align",
-            "auto_intervention_expert_info": expert_info,
+            "auto_intervention_motion_mode": "position_align",
+            "auto_intervention_use_position_align": bool(not align_done),
+            "auto_intervention_target_tcp_xyz": target_tcp_xyz.tolist(),
+            "auto_intervention_tcp_xyz": tcp_xyz.tolist(),
+            "auto_intervention_align_error": position_error,
+            "auto_intervention_align_done": bool(align_done),
             "auto_intervention_action": action.astype(np.float32, copy=True),
         }
+
+    def _start_insert_phase(self) -> None:
+        self._recovery_phase = "insert"
+        self._recovery_phase_steps_remaining = self._insert_steps_remaining
+
+    def _sample_insert_action(self) -> tuple[np.ndarray, dict[str, Any]]:
+        action, info = self._sample_expert_action()
+        if action is None:
+            self._finish_takeover()
+            action = np.zeros(self.action_dim, dtype=np.float32)
+        info.update(
+            {
+                "auto_intervention_phase": "insert",
+                "auto_intervention_takeover_mode": self._takeover_mode,
+                "auto_intervention_finished_descent": bool(
+                    getattr(self.expert, "finished_descent", lambda: False)()
+                ),
+                "auto_intervention_insert_steps_remaining": int(
+                    self._insert_steps_remaining
+                ),
+            }
+        )
+        return action, info
+
+    def _start_hold_phase(self) -> None:
+        if self._hold_steps_remaining > 0:
+            self._recovery_phase = "hold"
+            self._recovery_phase_steps_remaining = self._hold_steps_remaining
+        else:
+            self._finish_takeover()
+
+    def _sample_hold_action(self) -> tuple[np.ndarray, dict[str, Any]]:
+        action = np.zeros(self.action_dim, dtype=np.float32)
+        return action, {
+            "auto_intervention_expert": "rule_based_hold",
+            "auto_intervention_phase": "hold",
+            "auto_intervention_takeover_mode": self._takeover_mode,
+            "auto_intervention_hold_steps_remaining": int(self._hold_steps_remaining),
+            "auto_intervention_action": action.astype(np.float32, copy=True),
+        }
+
+    def _finish_takeover(self) -> None:
+        self._recovery_phase = ""
+        self._recovery_phase_steps_remaining = 0
+        self._takeover_steps_remaining = 0
+        self._retract_steps_remaining = 0
+        self._insert_steps_remaining = 0
+        self._hold_steps_remaining = 0
+        self._escape_target_tcp_xyz = None
+        self._lift_target_tcp_z = None
 
     def _target_tcp_xyz_away_from_port(self) -> tuple[np.ndarray, np.ndarray]:
         port_tf = self.expert._lookup_transform(
@@ -540,6 +681,10 @@ class AutoExpertIntervention:
         return target_tcp_xyz, tcp_xyz
 
     def _target_tcp_z_above_port(self) -> tuple[float, float]:
+        target_tcp_xyz, tcp_xyz = self._target_tcp_xyz_above_port()
+        return float(target_tcp_xyz[2]), float(tcp_xyz[2])
+
+    def _target_tcp_xyz_above_port(self) -> tuple[np.ndarray, np.ndarray]:
         port_tf = self.expert._lookup_transform(
             "base_link",
             self.expert.port_frame,
@@ -553,16 +698,42 @@ class AutoExpertIntervention:
             "gripper/tcp",
         ).transform
 
-        port_z = float(port_tf.translation.z)
-        plug_z = float(plug_tf.translation.z)
-        tcp_z = float(gripper_tf.translation.z)
-        plug_tip_tcp_offset_z = tcp_z - plug_z
-        target_tcp_z = (
-            port_z
-            + float(self.config.lift_z_offset)
-            + plug_tip_tcp_offset_z
+        tcp_xyz = np.array(
+            [
+                gripper_tf.translation.x,
+                gripper_tf.translation.y,
+                gripper_tf.translation.z,
+            ],
+            dtype=np.float64,
         )
-        return target_tcp_z, tcp_z
+
+        port_xyz = np.array(
+            [
+                port_tf.translation.x,
+                port_tf.translation.y,
+                port_tf.translation.z,
+            ],
+            dtype=np.float64,
+        )
+        plug_xyz = np.array(
+            [
+                plug_tf.translation.x,
+                plug_tf.translation.y,
+                plug_tf.translation.z,
+            ],
+            dtype=np.float64,
+        )
+        plug_tip_gripper_offset = tcp_xyz - plug_xyz
+        target_tcp_xyz = np.array(
+            [
+                port_xyz[0],
+                port_xyz[1],
+                port_xyz[2] + float(self.config.recover_z_offset)
+                - plug_tip_gripper_offset[2],
+            ],
+            dtype=np.float64,
+        )
+        return target_tcp_xyz, tcp_xyz
 
     @staticmethod
     def _needs_retraction(reason: str) -> bool:

@@ -176,6 +176,20 @@ class HilSerlPolicy(Policy):
                     self.train_config.auto_intervention_min_expert_action_norm,
                 )
             ),
+            full_takeover_probability=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_full_takeover_probability",
+                    self.train_config.auto_intervention_full_takeover_probability,
+                )
+            ),
+            recover_z_offset=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_recover_z_offset",
+                    self.train_config.auto_intervention_recover_z_offset,
+                )
+            ),
             escape_enabled=_as_bool(
                 _ros_param(
                     parent_node,
@@ -275,6 +289,33 @@ class HilSerlPolicy(Policy):
                         parent_node,
                         "hilserl_auto_intervention_align_steps",
                         self.train_config.auto_intervention_align_steps,
+                    )
+                ),
+                0,
+            ),
+            align_tolerance=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_align_tolerance",
+                    self.train_config.auto_intervention_align_tolerance,
+                )
+            ),
+            full_insert_max_steps=max(
+                int(
+                    _ros_param(
+                        parent_node,
+                        "hilserl_auto_intervention_full_insert_max_steps",
+                        self.train_config.auto_intervention_full_insert_max_steps,
+                    )
+                ),
+                0,
+            ),
+            full_hold_steps=max(
+                int(
+                    _ros_param(
+                        parent_node,
+                        "hilserl_auto_intervention_full_hold_steps",
+                        self.train_config.auto_intervention_full_hold_steps,
                     )
                 ),
                 0,
@@ -391,8 +432,12 @@ class HilSerlPolicy(Policy):
                 f"force>={self.auto_intervention_config.force_threshold:.2f}, "
                 f"force_delta>={self.auto_intervention_config.force_delta_threshold:.2f}, "
                 f"force_baseline_steps={self.auto_intervention_config.force_baseline_steps}, "
+                f"full_takeover_probability="
+                f"{self.auto_intervention_config.full_takeover_probability:.2f}, "
                 f"escape={self.auto_intervention_config.escape_enabled}, "
                 f"escape_distance={self.auto_intervention_config.escape_distance:.3f}, "
+                f"recover_z_offset={self.auto_intervention_config.recover_z_offset:.3f}, "
+                f"align_tolerance={self.auto_intervention_config.align_tolerance:.3f}, "
                 f"no_z_progress_steps={self.auto_intervention_config.no_z_progress_steps}, "
                 f"timeout_step={self.auto_intervention_config.timeout_step}, "
                 f"takeover_steps={self.auto_intervention_config.takeover_steps}"
@@ -514,7 +559,7 @@ class HilSerlPolicy(Policy):
             config=GroundTruthExpertConfig(
                 approach_steps=0,
                 control_hz=self.control_hz,
-                initial_z_offset=self.auto_intervention_config.lift_z_offset,
+                initial_z_offset=self.auto_intervention_config.recover_z_offset,
                 min_z_offset=self.auto_intervention_expert_min_z_offset,
                 z_step=self.auto_intervention_expert_z_step,
                 linear_gain=self.auto_intervention_expert_linear_gain,
@@ -538,18 +583,37 @@ class HilSerlPolicy(Policy):
         intervention_info: dict,
     ) -> MotionUpdate | None:
         if intervention_info.get("auto_intervention_use_position_escape", False):
-            return self._make_position_escape_motion_update(intervention_info)
+            return self._make_xyz_position_motion_update(
+                intervention_info,
+                target_key="auto_intervention_target_tcp_xyz",
+                active_key="auto_intervention_position_escape_active",
+                error_key="auto_intervention_position_escape_error",
+                motion_mode="position_escape",
+            )
+        if intervention_info.get("auto_intervention_use_position_align", False):
+            return self._make_xyz_position_motion_update(
+                intervention_info,
+                target_key="auto_intervention_target_tcp_xyz",
+                active_key="auto_intervention_position_align_active",
+                error_key="auto_intervention_position_align_error",
+                motion_mode="position_align",
+            )
         if intervention_info.get("auto_intervention_use_position_lift", False):
             return self._make_position_lift_motion_update(intervention_info)
         return None
 
-    def _make_position_escape_motion_update(
+    def _make_xyz_position_motion_update(
         self,
         intervention_info: dict,
+        *,
+        target_key: str,
+        active_key: str,
+        error_key: str,
+        motion_mode: str,
     ) -> MotionUpdate | None:
-        target_tcp_xyz = intervention_info.get("auto_intervention_target_tcp_xyz")
+        target_tcp_xyz = intervention_info.get(target_key)
         if target_tcp_xyz is None:
-            intervention_info["auto_intervention_position_escape_active"] = False
+            intervention_info[active_key] = False
             return None
 
         try:
@@ -559,8 +623,8 @@ class HilSerlPolicy(Policy):
                 _tf_time(),
             ).transform
         except Exception as exc:
-            intervention_info["auto_intervention_position_escape_error"] = str(exc)
-            intervention_info["auto_intervention_position_escape_active"] = False
+            intervention_info[error_key] = str(exc)
+            intervention_info[active_key] = False
             return None
 
         pose = Pose()
@@ -570,9 +634,9 @@ class HilSerlPolicy(Policy):
         pose.orientation = gripper_tf.rotation
 
         motion_update = self._make_base_position_motion_update(pose)
-        intervention_info["auto_intervention_motion_mode"] = "position_escape"
+        intervention_info["auto_intervention_motion_mode"] = motion_mode
         intervention_info["auto_intervention_motion_frame_id"] = "base_link"
-        intervention_info["auto_intervention_position_escape_active"] = True
+        intervention_info[active_key] = True
         return motion_update
 
     def _make_position_lift_motion_update(
@@ -638,6 +702,7 @@ class HilSerlPolicy(Policy):
         action_list = [float(x) for x in action.reshape(-1)]
         reason = info.get("auto_intervention_reason", "<unknown>")
         phase = info.get("auto_intervention_phase", "<unknown>")
+        takeover_mode = info.get("auto_intervention_takeover_mode")
         motion_mode = info.get("auto_intervention_motion_mode")
         force_norm = info.get("force_norm", float("nan"))
         force_delta_norm = info.get("force_delta_norm")
@@ -647,6 +712,9 @@ class HilSerlPolicy(Policy):
         escape_error = info.get("auto_intervention_escape_xy_error")
         escape_timed_out = info.get("auto_intervention_escape_timed_out")
         position_escape_active = info.get("auto_intervention_position_escape_active")
+        align_error = info.get("auto_intervention_align_error")
+        align_timed_out = info.get("auto_intervention_align_timed_out")
+        position_align_active = info.get("auto_intervention_position_align_active")
         lift_error = info.get("auto_intervention_lift_z_error")
         lift_timed_out = info.get("auto_intervention_lift_timed_out")
         position_lift_active = info.get("auto_intervention_position_lift_active")
@@ -662,19 +730,36 @@ class HilSerlPolicy(Policy):
             lift_text += f", escape_xy_error={float(escape_error):.4f}"
         if escape_timed_out is not None:
             lift_text += f", escape_timed_out={bool(escape_timed_out)}"
+        if align_error is not None:
+            lift_text += f", align_error={float(align_error):.4f}"
+        if align_timed_out is not None:
+            lift_text += f", align_timed_out={bool(align_timed_out)}"
         if lift_error is not None:
             lift_text += f", lift_z_error={float(lift_error):.4f}"
         if lift_timed_out is not None:
             lift_text += f", lift_timed_out={bool(lift_timed_out)}"
+        if info.get("auto_intervention_insert_steps_remaining") is not None:
+            lift_text += (
+                ", insert_steps_remaining="
+                f"{int(info.get('auto_intervention_insert_steps_remaining'))}"
+            )
+        if info.get("auto_intervention_hold_steps_remaining") is not None:
+            lift_text += (
+                ", hold_steps_remaining="
+                f"{int(info.get('auto_intervention_hold_steps_remaining'))}"
+            )
         motion_text = ""
         if motion_mode:
             motion_text = f", motion_mode={motion_mode}"
         if position_escape_active is not None:
             motion_text += f", position_escape_active={bool(position_escape_active)}"
+        if position_align_active is not None:
+            motion_text += f", position_align_active={bool(position_align_active)}"
         if position_lift_active is not None:
             motion_text += f", position_lift_active={bool(position_lift_active)}"
         self.get_logger().info(
-            f"Auto intervention step {step + 1}: reason={reason}, phase={phase}, "
+            f"Auto intervention step {step + 1}: reason={reason}, "
+            f"mode={takeover_mode}, phase={phase}, "
             f"action={action_list}, force_norm={force_norm:.3f}, "
             f"z_delta={z_delta:.6f}{force_text}{lift_text}{motion_text}"
         )

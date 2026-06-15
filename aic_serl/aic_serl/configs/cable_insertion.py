@@ -30,9 +30,9 @@ class CableInsertionTrainConfig:
     batch_size: int = 256
     cta_ratio: int = 2
     discount: float = 0.97
-    max_steps: int = 1_000_000
+    max_steps: int = 20000
     replay_buffer_capacity: int = 200_000
-    random_steps: int = 100
+    random_steps: int = 50
     training_starts: int = 100
     steps_per_update: int = 50
     log_period: int = 10
@@ -57,6 +57,9 @@ class CableInsertionTrainConfig:
     auto_intervention_expert_z_step: float = 0.002
     auto_intervention_expert_min_z_offset: float = -0.03
     auto_intervention_min_expert_action_norm: float = 0.15
+    auto_intervention_full_takeover_probability: float = 0.3
+    
+    auto_intervention_recover_z_offset: float = 0.2
     auto_intervention_escape_enabled: bool = True
     auto_intervention_escape_distance: float = 0.04
     auto_intervention_escape_z_offset: float = 0.015
@@ -93,7 +96,10 @@ class CableInsertionTrainConfig:
         0.0,
         0.0,
     )
-    auto_intervention_align_steps: int = 12
+    auto_intervention_align_steps: int = 24
+    auto_intervention_align_tolerance: float = 0.006
+    auto_intervention_full_insert_max_steps: int = 120
+    auto_intervention_full_hold_steps: int = 8
 
 
 def make_cable_insertion_observation_spec(
