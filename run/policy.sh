@@ -1,5 +1,5 @@
 export AIC_SERL_LEARNER_IP=localhost
-export AIC_SERL_CHECKPOINT_PATH=data/checkpoints/task1_rlpd_xyz3
+export AIC_SERL_CHECKPOINT_PATH=data/checkpoints/task1_rlpd_xyz3_pretrained
 export AIC_SERL_USE_CHEATCODE_APPROACH=1
 export AIC_SERL_APPROACH_STEPS=100
 export AIC_SERL_APPROACH_CONTROL_HZ=20

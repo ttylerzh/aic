@@ -86,6 +86,7 @@ class AutoExpertIntervention:
         action: np.ndarray,
         step: int,
         success: bool = False,
+        allow_new_takeover: bool = True,
     ) -> tuple[np.ndarray, bool, dict[str, Any]]:
         """Return either the policy action or an expert action.
 
@@ -102,12 +103,11 @@ class AutoExpertIntervention:
             self._update_progress_counter(info)
             return policy_action, False, info
 
-        already_intervening = (
-            self._takeover_steps_remaining > 0
-            or self._retract_steps_remaining > 0
-            or bool(self._recovery_phase)
-        )
-        if already_intervening:
+        if self.active:
+            self._update_progress_counter(info)
+            info["no_z_progress_count"] = int(self._no_z_progress_count)
+            reason = ""
+        elif not allow_new_takeover:
             self._update_progress_counter(info)
             info["no_z_progress_count"] = int(self._no_z_progress_count)
             reason = ""
@@ -165,6 +165,16 @@ class AutoExpertIntervention:
             }
         )
         return expert_action, True, info
+
+    @property
+    def active(self) -> bool:
+        return (
+            self._takeover_steps_remaining > 0
+            or self._retract_steps_remaining > 0
+            or bool(self._recovery_phase)
+            or self._insert_steps_remaining > 0
+            or self._hold_steps_remaining > 0
+        )
 
     def _measure(self, *, obs: dict, action: np.ndarray) -> dict[str, Any]:
         state = np.asarray(obs.get("state", []), dtype=np.float32).reshape(-1)

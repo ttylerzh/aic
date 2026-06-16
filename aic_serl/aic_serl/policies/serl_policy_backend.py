@@ -20,7 +20,7 @@ class HilSerlPolicyBackend:
     seed: int = 42
     action_dim: int = 3
     encoder_type: str = "resnet-pretrained"
-    load_pretrained_encoder: bool = False
+    load_pretrained_encoder: bool = True
     discount: float = 0.97
     argmax: bool = False
     port: int = 5588
@@ -28,7 +28,7 @@ class HilSerlPolicyBackend:
     wait_for_server: bool = False
     timeout_ms: int = 3000
     push_every: int = 1
-    random_steps: int = 100
+    random_steps: int = 0
     agent: Any = None
     client: Any = None
     data_store: Any = None
@@ -38,6 +38,8 @@ class HilSerlPolicyBackend:
     _rng: Any = None
     _insert_count: int = 0
     _sample_count: int = 0
+    _network_update_count: int = 0
+    _logger: Any = None
 
     @classmethod
     def from_environment(cls, *, action_dim: int = 3) -> "HilSerlPolicyBackend":
@@ -57,7 +59,7 @@ class HilSerlPolicyBackend:
             ),
             load_pretrained_encoder=not _env_bool(
                 "AIC_SERL_SKIP_PRETRAINED_ENCODER_LOAD",
-                True,
+                False,
             ),
             discount=_env_float("AIC_SERL_DISCOUNT", 0.97),
             argmax=_env_bool("AIC_SERL_ARGMAX", False),
@@ -66,10 +68,11 @@ class HilSerlPolicyBackend:
             wait_for_server=_env_bool("AIC_SERL_WAIT_FOR_LEARNER", False),
             timeout_ms=_env_int("AIC_SERL_TIMEOUT_MS", 3000),
             push_every=max(_env_int("AIC_SERL_PUSH_EVERY", 1), 1),
-            random_steps=max(_env_int("AIC_SERL_RANDOM_STEPS", 100), 0),
+            random_steps=max(_env_int("AIC_SERL_RANDOM_STEPS", 0), 0),
         )
 
     def load(self, logger=None) -> None:
+        self._logger = logger
         if self.checkpoint_path is None and self.learner_ip is None:
             self._log(
                 logger,
@@ -245,6 +248,14 @@ class HilSerlPolicyBackend:
         if self.agent is not None:
             self.agent = self.agent.replace(
                 state=self.agent.state.replace(params=params)
+            )
+            self._network_update_count += 1
+            self._log(
+                self._logger,
+                "Received HIL-SERL learner network update "
+                f"#{self._network_update_count} "
+                f"(sample_count={self._sample_count}, "
+                f"insert_count={self._insert_count}).",
             )
 
     @staticmethod

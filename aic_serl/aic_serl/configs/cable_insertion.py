@@ -31,15 +31,17 @@ class CableInsertionTrainConfig:
     cta_ratio: int = 2
     discount: float = 0.97
     max_steps: int = 20000
+    actor_max_episode_steps: int = 300
+    intervention_extra_steps: int = 180
     replay_buffer_capacity: int = 10000
-    random_steps: int = 50
+    random_steps: int = 0
     training_starts: int = 100
     steps_per_update: int = 50
     log_period: int = 10
     checkpoint_period: int = 1000
     buffer_period: int = 200
     encoder_type: str = "resnet-pretrained"
-    load_pretrained_encoder: bool = False
+    load_pretrained_encoder: bool = True
     setup_mode: str = "single-arm-fixed-gripper"
 
     # Rule-based online intervention. When a rule fires, the actor temporarily
@@ -58,7 +60,9 @@ class CableInsertionTrainConfig:
     auto_intervention_expert_min_z_offset: float = -0.03
     auto_intervention_min_expert_action_norm: float = 0.15
     auto_intervention_full_takeover_probability: float = 0.3
-    
+    auto_intervention_full_takeover_warmup_episodes: int = 10
+    auto_intervention_full_takeover_warmup_probability: float = 1.0
+
     auto_intervention_recover_z_offset: float = 0.2
     auto_intervention_escape_enabled: bool = True
     auto_intervention_escape_distance: float = 0.04

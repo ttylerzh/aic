@@ -1,4 +1,5 @@
 import os
+from dataclasses import replace
 
 import numpy as np
 from aic_control_interfaces.msg import MotionUpdate, TrajectoryGenerationMode
@@ -43,11 +44,28 @@ class HilSerlPolicy(Policy):
                 _ros_param(
                     parent_node,
                     "hilserl_max_episode_steps",
-                    _env_int("AIC_SERL_MAX_EPISODE_STEPS", 300),
+                    _env_int(
+                        "AIC_SERL_MAX_EPISODE_STEPS",
+                        self.train_config.actor_max_episode_steps,
+                    ),
                 )
             ),
             1,
         )
+        self.intervention_extra_steps = max(
+            int(
+                _ros_param(
+                    parent_node,
+                    "hilserl_intervention_extra_steps",
+                    _env_int(
+                        "AIC_SERL_INTERVENTION_EXTRA_STEPS",
+                        self.train_config.intervention_extra_steps,
+                    ),
+                )
+            ),
+            0,
+        )
+        self.hard_episode_steps = self.max_episode_steps + self.intervention_extra_steps
         self.control_hz = float(
             _ros_param(
                 parent_node,
@@ -366,6 +384,24 @@ class HilSerlPolicy(Policy):
                 self.train_config.auto_intervention_expert_min_z_offset,
             )
         )
+        self.auto_intervention_full_takeover_warmup_episodes = max(
+            int(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_full_takeover_warmup_episodes",
+                    self.train_config.auto_intervention_full_takeover_warmup_episodes,
+                )
+            ),
+            0,
+        )
+        self.auto_intervention_full_takeover_warmup_probability = float(
+            _ros_param(
+                parent_node,
+                "hilserl_auto_intervention_full_takeover_warmup_probability",
+                self.train_config.auto_intervention_full_takeover_warmup_probability,
+            )
+        )
+        self._episode_count = 0
         self._insertion_event = ""
         self._insertion_event_sub = None
         if self.use_insertion_event_reward and hasattr(
@@ -389,12 +425,14 @@ class HilSerlPolicy(Policy):
         self.get_logger().info(f"HilSerlPolicy received task: {task.id}")
         send_feedback("HIL-SERL closed-loop run started.")
         self._insertion_event = ""
+        episode_index = self._episode_count
+        self._episode_count += 1
 
         env = AICRosGymEnv(
             node=self._parent_node,
             config=AICRosGymEnvConfig(
                 control_hz=self.control_hz,
-                max_episode_steps=self.max_episode_steps,
+                max_episode_steps=self.hard_episode_steps,
             ),
             get_observation=get_observation,
             move_robot=move_robot,
@@ -425,15 +463,23 @@ class HilSerlPolicy(Policy):
                 send_feedback(str(exc))
                 return False
 
-        intervention = self._make_auto_intervention(task)
+        full_takeover_probability, full_takeover_warmup_active = (
+            self._auto_intervention_full_takeover_probability(episode_index)
+        )
+        intervention = self._make_auto_intervention(
+            task,
+            full_takeover_probability=full_takeover_probability,
+        )
         if intervention is not None:
             self.get_logger().info(
                 "Auto expert intervention enabled: "
                 f"force>={self.auto_intervention_config.force_threshold:.2f}, "
                 f"force_delta>={self.auto_intervention_config.force_delta_threshold:.2f}, "
                 f"force_baseline_steps={self.auto_intervention_config.force_baseline_steps}, "
-                f"full_takeover_probability="
-                f"{self.auto_intervention_config.full_takeover_probability:.2f}, "
+                f"full_takeover_probability={full_takeover_probability:.2f}, "
+                f"warmup_active={full_takeover_warmup_active}, "
+                f"warmup_episodes="
+                f"{self.auto_intervention_full_takeover_warmup_episodes}, "
                 f"escape={self.auto_intervention_config.escape_enabled}, "
                 f"escape_distance={self.auto_intervention_config.escape_distance:.3f}, "
                 f"recover_z_offset={self.auto_intervention_config.recover_z_offset:.3f}, "
@@ -442,12 +488,44 @@ class HilSerlPolicy(Policy):
                 f"timeout_step={self.auto_intervention_config.timeout_step}, "
                 f"takeover_steps={self.auto_intervention_config.takeover_steps}"
             )
+        self.get_logger().info(
+            "HIL-SERL episode horizon: "
+            f"soft={self.max_episode_steps}, "
+            f"intervention_extra={self.intervention_extra_steps}, "
+            f"hard={self.hard_episode_steps}"
+        )
 
         task_success = False
         intervention_count = 0
         intervention_steps = 0
+        policy_steps = 0
+        intervention_reward = 0.0
+        policy_reward = 0.0
+        success_with_intervention = False
+        success_without_intervention = False
+        success_after_intervention = False
+        last_reward_phase = ""
+        last_reward_takeover_mode = ""
+        takeover_mode_counts: dict[str, int] = {}
+        intervention_phase_counts: dict[str, int] = {}
         already_intervened = False
-        for step in range(self.max_episode_steps):
+        any_intervention = False
+        executed_steps = 0
+        ended_by_soft_horizon = False
+        for step in range(self.hard_episode_steps):
+            soft_horizon_reached = step >= self.max_episode_steps
+            allow_new_takeover = not soft_horizon_reached
+            if (
+                soft_horizon_reached
+                and (intervention is None or not intervention.active)
+            ):
+                ended_by_soft_horizon = True
+                self.get_logger().info(
+                    "HIL-SERL soft horizon reached with no active intervention; "
+                    "ending rollout."
+                )
+                break
+
             prev_obs = obs
             policy_action = self._sample_action(obs)
             action = policy_action
@@ -459,14 +537,34 @@ class HilSerlPolicy(Policy):
                     action=policy_action,
                     step=step,
                     success=self._task_succeeded(task),
+                    allow_new_takeover=allow_new_takeover,
                 )
                 if intervened:
                     intervention_steps += 1
+                    any_intervention = True
                     if not already_intervened:
                         intervention_count += 1
+                        takeover_mode = str(
+                            intervention_info.get(
+                                "auto_intervention_takeover_mode",
+                                "unknown",
+                            )
+                        )
+                        takeover_mode_counts[takeover_mode] = (
+                            takeover_mode_counts.get(takeover_mode, 0) + 1
+                        )
                     already_intervened = True
                 else:
                     already_intervened = False
+            if intervened:
+                phase = str(
+                    intervention_info.get("auto_intervention_phase", "unknown")
+                )
+                intervention_phase_counts[phase] = (
+                    intervention_phase_counts.get(phase, 0) + 1
+                )
+            else:
+                policy_steps += 1
             motion_update_override = self._make_intervention_motion_update(
                 intervention_info
             )
@@ -485,17 +583,40 @@ class HilSerlPolicy(Policy):
                 self.get_logger().error(f"HIL-SERL step failed: {exc}")
                 send_feedback(f"HIL-SERL step failed: {exc}")
                 return False
+            executed_steps = step + 1
 
             if not info.get("motion_update_sent", False):
                 send_feedback("HIL-SERL loop failed to send a motion update.")
                 return False
 
+            if intervened:
+                intervention_reward += float(reward)
+            else:
+                policy_reward += float(reward)
+            if reward > 0.0 or bool(info.get("success", False)):
+                last_reward_phase = str(
+                    intervention_info.get("auto_intervention_phase", "policy")
+                )
+                last_reward_takeover_mode = str(
+                    intervention_info.get("auto_intervention_takeover_mode", "")
+                )
+
+            intervention_active_after_step = (
+                intervention is not None and intervention.active
+            )
+            soft_truncated = (
+                not terminated
+                and not truncated
+                and step + 1 >= self.max_episode_steps
+                and not intervention_active_after_step
+            )
+            transition_done = terminated or truncated or soft_truncated
             transition = make_hilserl_transition(
                 observation=prev_obs,
                 action=action,
                 next_observation=obs,
                 reward=reward,
-                done=terminated or truncated,
+                done=transition_done,
                 info={
                     **info,
                     **intervention_info,
@@ -506,20 +627,38 @@ class HilSerlPolicy(Policy):
                     "auto_intervention_enabled": bool(intervention is not None),
                     "auto_intervention": bool(intervened),
                     "action_dim": int(action.shape[0]),
-                    "truncated": bool(truncated),
+                    "truncated": bool(truncated or soft_truncated),
+                    "env_truncated": bool(truncated),
+                    "soft_truncated": bool(soft_truncated),
+                    "soft_horizon_steps": int(self.max_episode_steps),
+                    "hard_horizon_steps": int(self.hard_episode_steps),
+                    "soft_horizon_reached": bool(step + 1 >= self.max_episode_steps),
+                    "hard_horizon_reached": bool(step + 1 >= self.hard_episode_steps),
+                    "new_intervention_allowed": bool(allow_new_takeover),
                 },
             )
             self.backend.insert_transition(transition, intervention=intervened)
-            task_success = bool(terminated and reward > 0.0)
+            if terminated and reward > 0.0:
+                task_success = True
+                success_with_intervention = bool(any_intervention)
+                success_without_intervention = not success_with_intervention
+                success_after_intervention = bool(any_intervention and not intervened)
+            horizon_text = (
+                f"{step + 1}/{self.max_episode_steps}"
+                if step + 1 <= self.max_episode_steps
+                else f"{step + 1}/{self.max_episode_steps}+{self.intervention_extra_steps}"
+            )
             self.get_logger().info(
-                f"HIL-SERL step {step + 1}/{self.max_episode_steps}: "
+                f"HIL-SERL step {horizon_text}: "
                 f"reward={reward:.3f}, intervention={intervened}"
             )
             send_feedback(
-                f"HIL-SERL step {step + 1}/{self.max_episode_steps}: "
+                f"HIL-SERL step {horizon_text}: "
                 f"reward={reward:.3f}, intervention={intervened}"
             )
-            if terminated or truncated:
+            if soft_truncated:
+                ended_by_soft_horizon = True
+            if terminated or truncated or soft_truncated:
                 break
 
         self.backend.send_stats(
@@ -527,9 +666,80 @@ class HilSerlPolicy(Policy):
                 "environment": {
                     "episode": {
                         "success": float(task_success),
-                        "steps": step + 1,
+                        "success_with_intervention": float(
+                            success_with_intervention
+                        ),
+                        "success_without_intervention": float(
+                            success_without_intervention
+                        ),
+                        "success_after_intervention": float(
+                            success_after_intervention
+                        ),
+                        "steps": int(executed_steps),
+                        "policy_steps": int(policy_steps),
+                        "soft_horizon_steps": int(self.max_episode_steps),
+                        "hard_horizon_steps": int(self.hard_episode_steps),
+                        "ended_by_soft_horizon": float(ended_by_soft_horizon),
                         "intervention_count": int(intervention_count),
                         "intervention_steps": int(intervention_steps),
+                        "intervention_fraction": (
+                            float(intervention_steps / executed_steps)
+                            if executed_steps > 0
+                            else 0.0
+                        ),
+                        "policy_reward": float(policy_reward),
+                        "intervention_reward": float(intervention_reward),
+                        "last_reward_from_intervention": float(
+                            last_reward_phase not in {"", "policy"}
+                        ),
+                        "last_reward_from_policy": float(
+                            last_reward_phase == "policy"
+                        ),
+                        "last_reward_phase_escape": float(
+                            last_reward_phase == "escape"
+                        ),
+                        "last_reward_phase_align": float(
+                            last_reward_phase == "align"
+                        ),
+                        "last_reward_phase_insert": float(
+                            last_reward_phase == "insert"
+                        ),
+                        "last_reward_phase_hold": float(
+                            last_reward_phase == "hold"
+                        ),
+                        "last_reward_takeover_full": float(
+                            last_reward_takeover_mode == "full"
+                        ),
+                        "last_reward_takeover_recover": float(
+                            last_reward_takeover_mode == "recover"
+                        ),
+                        "full_takeover_probability": float(
+                            full_takeover_probability
+                        ),
+                        "full_takeover_warmup_active": float(
+                            full_takeover_warmup_active
+                        ),
+                        "full_takeover_warmup_episodes": int(
+                            self.auto_intervention_full_takeover_warmup_episodes
+                        ),
+                        "takeover_mode_full_count": int(
+                            takeover_mode_counts.get("full", 0)
+                        ),
+                        "takeover_mode_recover_count": int(
+                            takeover_mode_counts.get("recover", 0)
+                        ),
+                        "phase_escape_steps": int(
+                            intervention_phase_counts.get("escape", 0)
+                        ),
+                        "phase_align_steps": int(
+                            intervention_phase_counts.get("align", 0)
+                        ),
+                        "phase_insert_steps": int(
+                            intervention_phase_counts.get("insert", 0)
+                        ),
+                        "phase_hold_steps": int(
+                            intervention_phase_counts.get("hold", 0)
+                        ),
                     }
                 }
             }
@@ -543,7 +753,27 @@ class HilSerlPolicy(Policy):
     def _sample_action(self, obs: dict):
         return self.backend.sample_action(obs)
 
-    def _make_auto_intervention(self, task: Task) -> AutoExpertIntervention | None:
+    def _auto_intervention_full_takeover_probability(
+        self,
+        episode_index: int,
+    ) -> tuple[float, bool]:
+        warmup_active = (
+            self.auto_intervention_full_takeover_warmup_episodes > 0
+            and episode_index
+            < self.auto_intervention_full_takeover_warmup_episodes
+        )
+        if warmup_active:
+            probability = self.auto_intervention_full_takeover_warmup_probability
+        else:
+            probability = self.auto_intervention_config.full_takeover_probability
+        return float(np.clip(probability, 0.0, 1.0)), bool(warmup_active)
+
+    def _make_auto_intervention(
+        self,
+        task: Task,
+        *,
+        full_takeover_probability: float,
+    ) -> AutoExpertIntervention | None:
         if not self.auto_intervention_config.enabled:
             return None
         if not hasattr(self._parent_node, "_tf_buffer"):
@@ -574,7 +804,10 @@ class HilSerlPolicy(Policy):
 
         return AutoExpertIntervention(
             expert=expert,
-            config=self.auto_intervention_config,
+            config=replace(
+                self.auto_intervention_config,
+                full_takeover_probability=float(full_takeover_probability),
+            ),
             action_dim=self.train_config.action_dim,
         )
 

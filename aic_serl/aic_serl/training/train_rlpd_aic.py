@@ -282,9 +282,7 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
 
     wandb_logger = None
     if args.wandb:
-        from serl_launcher.utils.launcher import make_wandb_logger
-
-        wandb_logger = make_wandb_logger(
+        wandb_logger = make_aic_wandb_logger(
             project="aic-serl",
             description="cable_insertion_rlpd",
             debug=args.debug,
@@ -457,10 +455,71 @@ def make_sac_pixel_agent_aic(
         augmentation_function=make_batch_augmentation_func(image_keys),
     )
     if use_pretrained_arch:
-        from serl_launcher.utils.train_utils import load_resnet10_params
-
-        agent = load_resnet10_params(agent, image_keys)
+        agent = load_local_resnet10_params(agent, image_keys)
     return agent
+
+
+def load_local_resnet10_params(agent, image_keys):
+    """Load the upstream ResNet-10 weights from the local AIC checkout."""
+
+    weight_path = find_resnet10_params_path()
+    encoder_params = load_legacy_jax_pickle(weight_path)
+
+    param_count = sum(x.size for x in jax.tree_util.tree_leaves(encoder_params))
+    print_green(
+        "Loaded ResNet-10 pretrained encoder weights "
+        f"({param_count / 1e6:.2f}M params) from {weight_path}."
+    )
+
+    new_params = agent.state.params
+    for image_key in image_keys:
+        new_encoder_params = new_params["modules_actor"]["encoder"][
+            f"encoder_{image_key}"
+        ]
+        if "pretrained_encoder" in new_encoder_params:
+            new_encoder_params = new_encoder_params["pretrained_encoder"]
+        for key in new_encoder_params:
+            if key in encoder_params:
+                new_encoder_params[key] = encoder_params[key]
+    return agent.replace(state=agent.state.replace(params=new_params))
+
+
+def find_resnet10_params_path() -> Path:
+    repo_root = Path(__file__).resolve().parents[3]
+    candidates = [
+        repo_root / "hil-serl" / "examples" / "experiments" / "resnet10_params.pkl",
+        Path.cwd() / "hil-serl" / "examples" / "experiments" / "resnet10_params.pkl",
+        Path.home() / ".serl" / "resnet10_params.pkl",
+    ]
+    for path in candidates:
+        if path.exists():
+            return path
+    raise FileNotFoundError(
+        "ResNet-10 pretrained weights were requested, but no local "
+        "resnet10_params.pkl was found. Expected one of: "
+        + ", ".join(str(path) for path in candidates)
+    )
+
+
+def load_legacy_jax_pickle(path: Path):
+    """Load old JAX pickles whose aval state still contains named_shape."""
+
+    from jax._src import array as jax_array
+
+    original_reconstruct_array = jax_array._reconstruct_array
+
+    def reconstruct_array_compat(fun, args, arr_state, aval_state):
+        if isinstance(aval_state, dict) and "named_shape" in aval_state:
+            aval_state = dict(aval_state)
+            aval_state.pop("named_shape", None)
+        return original_reconstruct_array(fun, args, arr_state, aval_state)
+
+    jax_array._reconstruct_array = reconstruct_array_compat
+    try:
+        with path.open("rb") as f:
+            return pkl.load(f)
+    finally:
+        jax_array._reconstruct_array = original_reconstruct_array
 
 
 class AICTrainableResNetEncoder(nn.Module):
@@ -675,6 +734,33 @@ def wait_for_online_data(replay_buffer, training_starts: int) -> None:
         time.sleep(1.0)
     pbar.update(len(replay_buffer) - pbar.n)
     pbar.close()
+
+
+def make_aic_wandb_logger(
+    *,
+    project: str,
+    description: str,
+    debug: bool = False,
+):
+    import uuid
+
+    from serl_launcher.common.wandb import WandBLogger
+
+    wandb_config = WandBLogger.get_default_config()
+    wandb_config.update(
+        {
+            "project": project,
+            "exp_descriptor": description,
+            "unique_identifier": uuid.uuid4().hex[:8],
+            "tag": description,
+        }
+    )
+    return WandBLogger(
+        wandb_config=wandb_config,
+        variant={},
+        wandb_output_dir=str(Path.cwd()),
+        debug=debug,
+    )
 
 
 def save_checkpoint(checkpoint_path: Path, agent, step: int) -> None:
