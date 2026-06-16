@@ -31,13 +31,13 @@ class CableInsertionTrainConfig:
     cta_ratio: int = 2
     discount: float = 0.97
     max_steps: int = 20000
-    replay_buffer_capacity: int = 200_000
+    replay_buffer_capacity: int = 10000
     random_steps: int = 50
     training_starts: int = 100
     steps_per_update: int = 50
     log_period: int = 10
-    checkpoint_period: int = 5_000
-    buffer_period: int = 5_000
+    checkpoint_period: int = 1000
+    buffer_period: int = 200
     encoder_type: str = "resnet-pretrained"
     load_pretrained_encoder: bool = False
     setup_mode: str = "single-arm-fixed-gripper"
