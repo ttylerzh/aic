@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import copy
 from dataclasses import replace
 import glob
+import os
 from pathlib import Path
 import pickle as pkl
+import re
 import time
 from typing import Any
 
@@ -755,12 +758,46 @@ def make_aic_wandb_logger(
             "tag": description,
         }
     )
-    return WandBLogger(
+    logger = WandBLogger(
         wandb_config=wandb_config,
         variant={},
         wandb_output_dir=str(Path.cwd()),
         debug=debug,
     )
+    register_wandb_sync_dir_simplifier(logger)
+    return logger
+
+
+def register_wandb_sync_dir_simplifier(logger) -> None:
+    """Rename local wandb/run-<time>-<id> folders to wandb/run-<time> on exit."""
+
+    run = getattr(logger, "run", None)
+    settings = getattr(run, "_settings", None)
+    sync_dir = getattr(settings, "sync_dir", None)
+    if not sync_dir:
+        return
+
+    source = Path(sync_dir)
+    match = re.match(r"^(?P<prefix>.+/run-\d{8}_\d{6})-.+$", str(source))
+    if match is None:
+        return
+    target = Path(match.group("prefix"))
+
+    def simplify() -> None:
+        if not source.exists() or source == target:
+            return
+        if target.exists():
+            return
+        source.rename(target)
+        latest = target.parent / "latest-run"
+        try:
+            if latest.is_symlink() or latest.exists():
+                latest.unlink()
+            os.symlink(target.name, latest)
+        except OSError:
+            pass
+
+    atexit.register(simplify)
 
 
 def save_checkpoint(checkpoint_path: Path, agent, step: int) -> None:

@@ -48,7 +48,7 @@ class CableInsertionTrainConfig:
     # replaces policy actions with the ground-truth insertion expert.
     auto_intervention_enabled: bool = True
     auto_intervention_force_threshold: float = 0.0
-    auto_intervention_force_delta_threshold: float = 8.0
+    auto_intervention_force_delta_threshold: float = 12.0
     auto_intervention_force_baseline_steps: int = 8
     auto_intervention_no_z_progress_steps: int = 8
     auto_intervention_min_z_progress: float = 0.0002
@@ -60,10 +60,11 @@ class CableInsertionTrainConfig:
     auto_intervention_expert_min_z_offset: float = -0.03
     auto_intervention_min_expert_action_norm: float = 0.15
     auto_intervention_full_takeover_probability: float = 0.3
-    auto_intervention_full_takeover_warmup_episodes: int = 10
+    auto_intervention_full_takeover_warmup_episodes: int = 0
     auto_intervention_full_takeover_warmup_probability: float = 1.0
 
-    auto_intervention_recover_z_offset: float = 0.2
+    auto_intervention_recover_z_offset: float = 0.08
+    auto_intervention_full_z_offset: float = 0.2
     auto_intervention_escape_enabled: bool = True
     auto_intervention_escape_distance: float = 0.04
     auto_intervention_escape_z_offset: float = 0.015
@@ -71,8 +72,8 @@ class CableInsertionTrainConfig:
     auto_intervention_escape_max_steps: int = 24
     auto_intervention_retract_steps: int = 8
     auto_intervention_retract_action: float = 0.35
-    auto_intervention_lift_z_offset: float = 0.08
-    auto_intervention_lift_min_raise: float = 0.06
+    auto_intervention_lift_z_offset: float = 0.16
+    auto_intervention_lift_min_raise: float = 0.10
     auto_intervention_lift_tolerance: float = 0.005
     auto_intervention_lift_max_steps: int = 40
     auto_intervention_lift_action: float = 0.7
@@ -102,6 +103,7 @@ class CableInsertionTrainConfig:
     )
     auto_intervention_align_steps: int = 24
     auto_intervention_align_tolerance: float = 0.006
+    auto_intervention_full_insert_align_tolerance: float = 0.01
     auto_intervention_full_insert_max_steps: int = 120
     auto_intervention_full_hold_steps: int = 8
 

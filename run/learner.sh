@@ -6,7 +6,7 @@ export LD_LIBRARY_PATH="${HILSERL_SITE_PACKAGES}/nvidia/cu13/lib:${HILSERL_SITE_
 
 pixi run -e hilserl python -m aic_serl.training.train_rlpd_aic \
   --learner \
-  --checkpoint-path data/checkpoints/task1_rlpd_xyz3_pretrained \
+  --checkpoint-path data/checkpoints/task1_rlpd_xyz3 \
   --demo-path data/demos_0614 \
   --training-starts 100 \
   --batch-size 256 \

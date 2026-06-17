@@ -208,6 +208,13 @@ class HilSerlPolicy(Policy):
                     self.train_config.auto_intervention_recover_z_offset,
                 )
             ),
+            full_z_offset=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_full_z_offset",
+                    self.train_config.auto_intervention_full_z_offset,
+                )
+            ),
             escape_enabled=_as_bool(
                 _ros_param(
                     parent_node,
@@ -316,6 +323,13 @@ class HilSerlPolicy(Policy):
                     parent_node,
                     "hilserl_auto_intervention_align_tolerance",
                     self.train_config.auto_intervention_align_tolerance,
+                )
+            ),
+            full_insert_align_tolerance=float(
+                _ros_param(
+                    parent_node,
+                    "hilserl_auto_intervention_full_insert_align_tolerance",
+                    self.train_config.auto_intervention_full_insert_align_tolerance,
                 )
             ),
             full_insert_max_steps=max(
@@ -483,7 +497,12 @@ class HilSerlPolicy(Policy):
                 f"escape={self.auto_intervention_config.escape_enabled}, "
                 f"escape_distance={self.auto_intervention_config.escape_distance:.3f}, "
                 f"recover_z_offset={self.auto_intervention_config.recover_z_offset:.3f}, "
+                f"full_z_offset={self.auto_intervention_config.full_z_offset:.3f}, "
+                f"lift_z_offset={self.auto_intervention_config.lift_z_offset:.3f}, "
+                f"lift_min_raise={self.auto_intervention_config.lift_min_raise:.3f}, "
                 f"align_tolerance={self.auto_intervention_config.align_tolerance:.3f}, "
+                "full_insert_align_tolerance="
+                f"{self.auto_intervention_config.full_insert_align_tolerance:.3f}, "
                 f"no_z_progress_steps={self.auto_intervention_config.no_z_progress_steps}, "
                 f"timeout_step={self.auto_intervention_config.timeout_step}, "
                 f"takeover_steps={self.auto_intervention_config.takeover_steps}"
@@ -947,6 +966,9 @@ class HilSerlPolicy(Policy):
         position_escape_active = info.get("auto_intervention_position_escape_active")
         align_error = info.get("auto_intervention_align_error")
         align_timed_out = info.get("auto_intervention_align_timed_out")
+        align_preserve_lift_height = info.get(
+            "auto_intervention_align_preserve_lift_height"
+        )
         position_align_active = info.get("auto_intervention_position_align_active")
         lift_error = info.get("auto_intervention_lift_z_error")
         lift_timed_out = info.get("auto_intervention_lift_timed_out")
@@ -967,6 +989,11 @@ class HilSerlPolicy(Policy):
             lift_text += f", align_error={float(align_error):.4f}"
         if align_timed_out is not None:
             lift_text += f", align_timed_out={bool(align_timed_out)}"
+        if align_preserve_lift_height is not None:
+            lift_text += (
+                ", align_preserve_lift_height="
+                f"{bool(align_preserve_lift_height)}"
+            )
         if lift_error is not None:
             lift_text += f", lift_z_error={float(lift_error):.4f}"
         if lift_timed_out is not None:
