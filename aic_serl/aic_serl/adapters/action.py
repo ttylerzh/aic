@@ -14,6 +14,9 @@ class ActionAdapter(Protocol):
     def to_motion_update(self, action: np.ndarray, clock: Clock) -> MotionUpdate:
         ...
 
+    def to_pose_motion_update(self, pose: Pose, clock: Clock) -> MotionUpdate:
+        ...
+
 
 @dataclass(frozen=True)
 class CartesianVelocityActionAdapter:
@@ -90,10 +93,7 @@ class CartesianVelocityActionAdapter:
             ) @ delta_xyz
         target_xyz = current_xyz + delta_xyz
 
-        motion_update = MotionUpdate()
-        motion_update.header.frame_id = self.target_frame
-        motion_update.header.stamp = clock.now().to_msg()
-        motion_update.pose = Pose(
+        pose = Pose(
             position=Point(
                 x=float(target_xyz[0]),
                 y=float(target_xyz[1]),
@@ -101,6 +101,15 @@ class CartesianVelocityActionAdapter:
             ),
             orientation=tcp_tf.rotation,
         )
+        return self.to_pose_motion_update(pose, clock)
+
+    def to_pose_motion_update(self, pose: Pose, clock: Clock) -> MotionUpdate:
+        """Build a base-frame position command for a fully specified TCP pose."""
+
+        motion_update = MotionUpdate()
+        motion_update.header.frame_id = self.target_frame
+        motion_update.header.stamp = clock.now().to_msg()
+        motion_update.pose = pose
         motion_update.target_stiffness = np.diag(self.stiffness).flatten()
         motion_update.target_damping = np.diag(self.damping).flatten()
         motion_update.feedforward_wrench_at_tip = Wrench(

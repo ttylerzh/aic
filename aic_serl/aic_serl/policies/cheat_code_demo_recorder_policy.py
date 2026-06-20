@@ -324,13 +324,16 @@ class CheatCodeDemoRecorderPolicy(Policy):
         for step in range(self.expert_config.approach_steps):
             final_step = step + 1
             try:
-                action, expert_info = expert.sample_approach_action(step)
+                pose, expert_info = expert.sample_approach_pose(step)
             except TransformException as exc:
                 self._log_warn(f"TF lookup failed during demo approach: {exc}")
                 self.sleep_for(self.observation_poll_sec)
                 continue
 
-            motion_update = self.action_adapter.to_motion_update(action, self.get_clock())
+            motion_update = self.action_adapter.to_pose_motion_update(
+                pose,
+                self.get_clock(),
+            )
             motion_update_sent = move_robot(motion_update=motion_update)
             if motion_update_sent is False:
                 send_feedback("CheatCode approach failed to send a motion update.")

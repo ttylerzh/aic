@@ -5,6 +5,7 @@ import math
 from typing import Any
 
 import numpy as np
+from geometry_msgs.msg import Point, Pose, Quaternion
 from rclpy.time import Time
 from tf2_ros import TransformException
 
@@ -121,6 +122,22 @@ class GroundTruthCableInsertionExpert:
             expert_name="ground_truth_cheat_code_approach",
         )
 
+    def sample_approach_pose(self, step: int) -> tuple[Pose, dict[str, Any]]:
+        """Return the full base-frame target pose for the CheatCode approach phase."""
+
+        fraction = min(
+            (step + 1) / max(float(self.config.approach_steps), 1.0),
+            1.0,
+        )
+        pose, info = self._sample_pose_for_phase(
+            slerp_fraction=fraction,
+            position_fraction=fraction,
+            z_offset=self.config.initial_z_offset,
+            reset_xy_integrator=True,
+            expert_name="ground_truth_cheat_code_approach_pose",
+        )
+        return pose, info
+
     def sample_insertion_action(self) -> tuple[np.ndarray, dict[str, Any]]:
         """Run the post-approach insertion/descent phase only."""
 
@@ -135,6 +152,49 @@ class GroundTruthCableInsertionExpert:
             reset_xy_integrator=False,
             expert_name="ground_truth_cheat_code_insertion",
         )
+
+    def _sample_pose_for_phase(
+        self,
+        *,
+        slerp_fraction: float,
+        position_fraction: float,
+        z_offset: float,
+        reset_xy_integrator: bool,
+        expert_name: str,
+    ) -> tuple[Pose, dict[str, Any]]:
+        port_tf = self._lookup_transform("base_link", self.port_frame).transform
+        plug_tf = self._lookup_transform("base_link", self.cable_tip_frame).transform
+        gripper_tf = self._lookup_transform("base_link", "gripper/tcp").transform
+
+        target_xyz, target_quat = self._calc_gripper_target(
+            port_tf=port_tf,
+            plug_tf=plug_tf,
+            gripper_tf=gripper_tf,
+            slerp_fraction=slerp_fraction,
+            position_fraction=position_fraction,
+            z_offset=z_offset,
+            reset_xy_integrator=reset_xy_integrator,
+        )
+        plug_xyz = _translation_to_array(plug_tf)
+        port_xyz = _translation_to_array(port_tf)
+        pose = Pose(
+            position=Point(
+                x=float(target_xyz[0]),
+                y=float(target_xyz[1]),
+                z=float(target_xyz[2]),
+            ),
+            orientation=_wxyz_to_geometry_quat(target_quat),
+        )
+        info = {
+            "expert": expert_name,
+            "z_offset": float(z_offset),
+            "position_fraction": float(position_fraction),
+            "plug_port_distance": float(np.linalg.norm(port_xyz - plug_xyz)),
+            "target_position_error": float(
+                np.linalg.norm(target_xyz - _translation_to_array(gripper_tf))
+            ),
+        }
+        return pose, info
 
     def succeeded(self) -> bool:
         port_tf = self._lookup_transform("base_link", self.port_frame).transform
@@ -253,6 +313,16 @@ def _geometry_quat_to_wxyz(quaternion) -> np.ndarray:
             [quaternion.w, quaternion.x, quaternion.y, quaternion.z],
             dtype=np.float64,
         )
+    )
+
+
+def _wxyz_to_geometry_quat(q: np.ndarray) -> Quaternion:
+    q = _quat_normalize(q)
+    return Quaternion(
+        w=float(q[0]),
+        x=float(q[1]),
+        y=float(q[2]),
+        z=float(q[3]),
     )
 
 

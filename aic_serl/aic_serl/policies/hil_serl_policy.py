@@ -1141,13 +1141,16 @@ class HilSerlPolicy(Policy):
         )
         for step in range(self.approach_steps):
             try:
-                action, info = expert.sample_approach_action(step)
+                pose, info = expert.sample_approach_pose(step)
             except Exception as exc:
                 self.get_logger().error(f"CheatCode approach failed: {exc}")
                 send_feedback(f"CheatCode approach failed: {exc}")
                 return False
 
-            motion_update = self.action_adapter.to_motion_update(action, self.get_clock())
+            motion_update = self.action_adapter.to_pose_motion_update(
+                pose,
+                self.get_clock(),
+            )
             safety_info = {}
             if workspace_limiter is not None:
                 motion_update = workspace_limiter.filter_motion_update(
