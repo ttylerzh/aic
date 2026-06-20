@@ -3,8 +3,9 @@ from typing import Protocol
 
 import numpy as np
 from aic_control_interfaces.msg import MotionUpdate, TrajectoryGenerationMode
-from geometry_msgs.msg import Twist, Vector3, Wrench
+from geometry_msgs.msg import Point, Pose, Vector3, Wrench
 from rclpy.clock import Clock
+from rclpy.time import Time
 
 
 class ActionAdapter(Protocol):
@@ -16,11 +17,20 @@ class ActionAdapter(Protocol):
 
 @dataclass(frozen=True)
 class CartesianVelocityActionAdapter:
-    """Maps normalized xyz or 6D actions to Cartesian velocity commands."""
+    """Maps normalized xyz actions to end-effector pose increments.
 
-    linear_scale: float = 0.025
+    The class name is kept for compatibility with existing imports. Its control
+    semantics match the original HIL-SERL Franka environment more closely:
+    normalized xyz is interpreted as a small delta in ``frame_id`` and converted
+    into a base-frame position target. Orientation is held fixed.
+    """
+
+    linear_scale: float = 0.003
     angular_scale: float = 0.25
     frame_id: str = "gripper/tcp"
+    target_frame: str = "base_link"
+    tcp_frame: str = "gripper/tcp"
+    tf_buffer: object | None = None
     stiffness: tuple[float, float, float, float, float, float] = (
         150.0,
         150.0,
@@ -46,20 +56,50 @@ class CartesianVelocityActionAdapter:
             raise ValueError(f"Expected 3D xyz or 6D action, got shape {action.shape}")
 
         action = np.clip(action, -1.0, 1.0)
+        if self.tf_buffer is None:
+            raise RuntimeError(
+                "CartesianVelocityActionAdapter now requires a tf_buffer to "
+                "convert xyz pose increments into position targets."
+            )
+
+        tcp_tf = self.tf_buffer.lookup_transform(
+            self.target_frame,
+            self.tcp_frame,
+            Time(),
+        ).transform
+        current_xyz = np.array(
+            [
+                tcp_tf.translation.x,
+                tcp_tf.translation.y,
+                tcp_tf.translation.z,
+            ],
+            dtype=np.float64,
+        )
+        delta_xyz = action[:3] * float(self.linear_scale)
+        if self.frame_id == self.tcp_frame:
+            delta_xyz = _quat_to_matrix(
+                np.array(
+                    [
+                        tcp_tf.rotation.w,
+                        tcp_tf.rotation.x,
+                        tcp_tf.rotation.y,
+                        tcp_tf.rotation.z,
+                    ],
+                    dtype=np.float64,
+                )
+            ) @ delta_xyz
+        target_xyz = current_xyz + delta_xyz
+
         motion_update = MotionUpdate()
-        motion_update.header.frame_id = self.frame_id
+        motion_update.header.frame_id = self.target_frame
         motion_update.header.stamp = clock.now().to_msg()
-        motion_update.velocity = Twist(
-            linear=Vector3(
-                x=float(action[0] * self.linear_scale),
-                y=float(action[1] * self.linear_scale),
-                z=float(action[2] * self.linear_scale),
+        motion_update.pose = Pose(
+            position=Point(
+                x=float(target_xyz[0]),
+                y=float(target_xyz[1]),
+                z=float(target_xyz[2]),
             ),
-            angular=Vector3(
-                x=float(action[3] * self.angular_scale),
-                y=float(action[4] * self.angular_scale),
-                z=float(action[5] * self.angular_scale),
-            ),
+            orientation=tcp_tf.rotation,
         )
         motion_update.target_stiffness = np.diag(self.stiffness).flatten()
         motion_update.target_damping = np.diag(self.damping).flatten()
@@ -69,6 +109,22 @@ class CartesianVelocityActionAdapter:
         )
         motion_update.wrench_feedback_gains_at_tip = [0.0] * 6
         motion_update.trajectory_generation_mode.mode = (
-            TrajectoryGenerationMode.MODE_VELOCITY
+            TrajectoryGenerationMode.MODE_POSITION
         )
         return motion_update
+
+
+def _quat_to_matrix(q: np.ndarray) -> np.ndarray:
+    q = np.asarray(q, dtype=np.float64).reshape(4)
+    norm = np.linalg.norm(q)
+    if norm <= 0.0:
+        return np.eye(3, dtype=np.float64)
+    w, x, y, z = q / norm
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )

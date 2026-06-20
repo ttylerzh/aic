@@ -23,6 +23,7 @@ from aic_serl.demos.transition_recorder import make_hilserl_transition
 from aic_serl.envs import AICRosGymEnv, AICRosGymEnvConfig
 from aic_serl.intervention import AutoExpertIntervention, AutoExpertInterventionConfig
 from aic_serl.policies.serl_policy_backend import HilSerlPolicyBackend
+from aic_serl.safety import WorkspaceSafetyLimiter
 
 
 class HilSerlPolicy(Policy):
@@ -34,7 +35,9 @@ class HilSerlPolicy(Policy):
         self.observation_adapter = make_cable_insertion_observation_adapter(
             self.train_config
         )
-        self.action_adapter = CartesianVelocityActionAdapter()
+        self.action_adapter = CartesianVelocityActionAdapter(
+            tf_buffer=getattr(parent_node, "_tf_buffer", None)
+        )
         self.backend = HilSerlPolicyBackend.from_environment(
             action_dim=self.train_config.action_dim
         )
@@ -110,6 +113,29 @@ class HilSerlPolicy(Policy):
                 "hilserl_approach_initial_z_offset",
                 _env_float("AIC_SERL_APPROACH_INITIAL_Z_OFFSET", 0.2),
             )
+        )
+        self.workspace_safety_enabled = _as_bool(
+            _ros_param(
+                parent_node,
+                "hilserl_workspace_safety_enabled",
+                self.train_config.workspace_safety_enabled,
+            )
+        )
+        self.workspace_safety_low_offset = _as_float_tuple(
+            _ros_param(
+                parent_node,
+                "hilserl_workspace_safety_low_offset",
+                list(self.train_config.workspace_safety_low_offset),
+            ),
+            expected_len=3,
+        )
+        self.workspace_safety_high_offset = _as_float_tuple(
+            _ros_param(
+                parent_node,
+                "hilserl_workspace_safety_high_offset",
+                list(self.train_config.workspace_safety_high_offset),
+            ),
+            expected_len=3,
         )
         self.auto_intervention_config = AutoExpertInterventionConfig(
             enabled=_as_bool(
@@ -441,6 +467,7 @@ class HilSerlPolicy(Policy):
         self._insertion_event = ""
         episode_index = self._episode_count
         self._episode_count += 1
+        workspace_limiter = self._make_workspace_safety_limiter(task)
 
         env = AICRosGymEnv(
             node=self._parent_node,
@@ -454,6 +481,11 @@ class HilSerlPolicy(Policy):
             action_adapter=self.action_adapter,
             reward_fn=self._sparse_insertion_reward,
             success_fn=lambda _obs, _info: self._task_succeeded(task),
+            motion_update_filter=(
+                workspace_limiter.filter_motion_update
+                if workspace_limiter is not None
+                else None
+            ),
         )
 
         try:
@@ -468,6 +500,7 @@ class HilSerlPolicy(Policy):
                 task=task,
                 move_robot=move_robot,
                 send_feedback=send_feedback,
+                workspace_limiter=workspace_limiter,
             ):
                 return False
             try:
@@ -513,6 +546,13 @@ class HilSerlPolicy(Policy):
             f"intervention_extra={self.intervention_extra_steps}, "
             f"hard={self.hard_episode_steps}"
         )
+        if workspace_limiter is not None:
+            self.get_logger().info(
+                "HIL-SERL workspace safety enabled: "
+                f"center={workspace_limiter.center_frame}, "
+                f"low_offset={self.workspace_safety_low_offset}, "
+                f"high_offset={self.workspace_safety_high_offset}"
+            )
 
         task_success = False
         intervention_count = 0
@@ -520,6 +560,7 @@ class HilSerlPolicy(Policy):
         policy_steps = 0
         intervention_reward = 0.0
         policy_reward = 0.0
+        workspace_safety_clip_count = 0
         success_with_intervention = False
         success_without_intervention = False
         success_after_intervention = False
@@ -607,6 +648,14 @@ class HilSerlPolicy(Policy):
             if not info.get("motion_update_sent", False):
                 send_feedback("HIL-SERL loop failed to send a motion update.")
                 return False
+            if info.get("workspace_safety_clipped", False):
+                workspace_safety_clip_count += 1
+                self.get_logger().info(
+                    "Workspace safety clipped motion update: "
+                    f"mode={info.get('workspace_safety_mode')}, "
+                    f"target={info.get('workspace_safety_target_xyz')}, "
+                    f"clipped={info.get('workspace_safety_clipped_xyz')}"
+                )
 
             if intervened:
                 intervention_reward += float(reward)
@@ -708,6 +757,14 @@ class HilSerlPolicy(Policy):
                         ),
                         "policy_reward": float(policy_reward),
                         "intervention_reward": float(intervention_reward),
+                        "workspace_safety_clip_count": int(
+                            workspace_safety_clip_count
+                        ),
+                        "workspace_safety_clip_fraction": (
+                            float(workspace_safety_clip_count / executed_steps)
+                            if executed_steps > 0
+                            else 0.0
+                        ),
                         "last_reward_from_intervention": float(
                             last_reward_phase not in {"", "policy"}
                         ),
@@ -786,6 +843,37 @@ class HilSerlPolicy(Policy):
         else:
             probability = self.auto_intervention_config.full_takeover_probability
         return float(np.clip(probability, 0.0, 1.0)), bool(warmup_active)
+
+    def _make_workspace_safety_limiter(
+        self,
+        task: Task,
+    ) -> WorkspaceSafetyLimiter | None:
+        if not self.workspace_safety_enabled:
+            return None
+        if not hasattr(self._parent_node, "_tf_buffer"):
+            self.get_logger().info(
+                "Workspace safety disabled: parent node has no TF buffer."
+            )
+            return None
+
+        center_frame = (
+            f"task_board/{task.target_module_name}/{task.port_name}_link"
+        )
+        for frame in (center_frame, "gripper/tcp"):
+            if not self._wait_for_tf("base_link", frame):
+                self.get_logger().info(
+                    f"Workspace safety disabled: missing TF frame {frame}."
+                )
+                return None
+
+        return WorkspaceSafetyLimiter(
+            tf_buffer=self._parent_node._tf_buffer,
+            center_frame=center_frame,
+            low_offset=self.workspace_safety_low_offset,
+            high_offset=self.workspace_safety_high_offset,
+            control_dt=(1.0 / self.control_hz if self.control_hz > 0.0 else 0.0),
+            enabled=True,
+        )
 
     def _make_auto_intervention(
         self,
@@ -1030,6 +1118,7 @@ class HilSerlPolicy(Policy):
         task: Task,
         move_robot: MoveRobotCallback,
         send_feedback: SendFeedbackCallback,
+        workspace_limiter: WorkspaceSafetyLimiter | None = None,
     ) -> bool:
         expert = GroundTruthCableInsertionExpert(
             tf_buffer=self._parent_node._tf_buffer,
@@ -1059,6 +1148,18 @@ class HilSerlPolicy(Policy):
                 return False
 
             motion_update = self.action_adapter.to_motion_update(action, self.get_clock())
+            safety_info = {}
+            if workspace_limiter is not None:
+                motion_update = workspace_limiter.filter_motion_update(
+                    motion_update,
+                    info=safety_info,
+                )
+                if safety_info.get("workspace_safety_clipped", False):
+                    self.get_logger().info(
+                        "Workspace safety clipped CheatCode approach: "
+                        f"target={safety_info.get('workspace_safety_target_xyz')}, "
+                        f"clipped={safety_info.get('workspace_safety_clipped_xyz')}"
+                    )
             motion_update_sent = move_robot(motion_update=motion_update)
             if motion_update_sent is False:
                 send_feedback("CheatCode approach failed to send a motion update.")

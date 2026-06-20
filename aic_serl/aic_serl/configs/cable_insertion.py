@@ -44,6 +44,13 @@ class CableInsertionTrainConfig:
     load_pretrained_encoder: bool = True
     setup_mode: str = "single-arm-fixed-gripper"
 
+    # Target-port-centered xyz safety box, similar to HIL-SERL
+    # ABS_POSE_LIMIT_LOW/HIGH. These offsets are in base_link coordinates and
+    # are added to the current task port frame.
+    workspace_safety_enabled: bool = True
+    workspace_safety_low_offset: tuple[float, float, float] = (-0.06, -0.06, -0.03)
+    workspace_safety_high_offset: tuple[float, float, float] = (0.06, 0.06, 0.22)
+
     # Rule-based online intervention. When a rule fires, the actor temporarily
     # replaces policy actions with the ground-truth insertion expert.
     auto_intervention_enabled: bool = True

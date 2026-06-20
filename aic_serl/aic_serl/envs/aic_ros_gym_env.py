@@ -58,6 +58,8 @@ class AICRosGymEnv(gym.Env):
         action_adapter: CartesianVelocityActionAdapter | None = None,
         reward_fn=None,
         success_fn: Callable[[dict, dict], bool] | None = None,
+        motion_update_filter: Callable[[MotionUpdate, dict | None], MotionUpdate]
+        | None = None,
         sleep_fn: Callable[[float], None] | None = None,
     ):
         super().__init__()
@@ -66,9 +68,12 @@ class AICRosGymEnv(gym.Env):
         self.get_observation = get_observation
         self.move_robot = move_robot
         self.observation_adapter = observation_adapter or ObservationAdapter()
-        self.action_adapter = action_adapter or CartesianVelocityActionAdapter()
+        self.action_adapter = action_adapter or CartesianVelocityActionAdapter(
+            tf_buffer=getattr(node, "_tf_buffer", None)
+        )
         self.reward_fn = reward_fn
         self.success_fn = success_fn
+        self.motion_update_filter = motion_update_filter
         self.sleep_fn = sleep_fn
         self._episode_steps = 0
         self._running_return = 0.0
@@ -108,6 +113,12 @@ class AICRosGymEnv(gym.Env):
             motion_update = self.action_adapter.to_motion_update(
                 action, self._get_clock()
             )
+        motion_filter_info = {}
+        if self.motion_update_filter is not None:
+            motion_update = self.motion_update_filter(
+                motion_update,
+                info=motion_filter_info,
+            )
         move_result = self._move_robot(motion_update)
         self._sleep_one_control_period()
 
@@ -118,6 +129,7 @@ class AICRosGymEnv(gym.Env):
             "motion_update_frame_id": motion_update.header.frame_id,
             "motion_update_mode": int(motion_update.trajectory_generation_mode.mode),
             "motion_update_override": bool(motion_update_override is not None),
+            **motion_filter_info,
         }
         if self.success_fn is not None:
             info["success"] = bool(self.success_fn(obs, info))

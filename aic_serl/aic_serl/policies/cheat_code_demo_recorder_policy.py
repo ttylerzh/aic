@@ -32,7 +32,9 @@ class CheatCodeDemoRecorderPolicy(Policy):
     def __init__(self, parent_node):
         super().__init__(parent_node)
         self.observation_adapter = make_cable_insertion_observation_adapter()
-        self.action_adapter = CartesianVelocityActionAdapter()
+        self.action_adapter = CartesianVelocityActionAdapter(
+            tf_buffer=getattr(parent_node, "_tf_buffer", None)
+        )
         self.output_dir = Path(
             _ros_param(
                 parent_node,
