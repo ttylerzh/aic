@@ -1053,6 +1053,8 @@ class HilSerlPolicy(Policy):
         escape_timed_out = info.get("auto_intervention_escape_timed_out")
         position_escape_active = info.get("auto_intervention_position_escape_active")
         align_error = info.get("auto_intervention_align_error")
+        align_xy_error = info.get("auto_intervention_align_xy_error")
+        align_z_error = info.get("auto_intervention_align_z_error")
         align_timed_out = info.get("auto_intervention_align_timed_out")
         align_preserve_lift_height = info.get(
             "auto_intervention_align_preserve_lift_height"
@@ -1075,6 +1077,10 @@ class HilSerlPolicy(Policy):
             lift_text += f", escape_timed_out={bool(escape_timed_out)}"
         if align_error is not None:
             lift_text += f", align_error={float(align_error):.4f}"
+        if align_xy_error is not None:
+            lift_text += f", align_xy_error={float(align_xy_error):.4f}"
+        if align_z_error is not None:
+            lift_text += f", align_z_error={float(align_z_error):.4f}"
         if align_timed_out is not None:
             lift_text += f", align_timed_out={bool(align_timed_out)}"
         if align_preserve_lift_height is not None:

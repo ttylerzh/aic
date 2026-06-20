@@ -264,20 +264,23 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
     else:
         print_green("Demo terminal reward relabeling is disabled.")
     if not args.no_resume:
-        restore_saved_transitions(
+        replay_history = restore_saved_transitions(
             args.checkpoint_path,
             "buffer",
             replay_buffer,
             spec=make_cable_insertion_observation_spec(config),
             action_dim=config.action_dim,
         )
-        restore_saved_transitions(
+        demo_history = restore_saved_transitions(
             args.checkpoint_path,
             "demo_buffer",
             demo_buffer,
             spec=make_cable_insertion_observation_spec(config),
             action_dim=config.action_dim,
         )
+    else:
+        replay_history = []
+        demo_history = []
 
     if args.dry_run:
         print_green("Dry run complete. Exiting before learner loop.")
@@ -303,6 +306,8 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
         agent=agent,
         replay_buffer=replay_buffer,
         demo_buffer=demo_buffer,
+        replay_history=replay_history,
+        demo_history=demo_history,
         wandb_logger=wandb_logger,
     )
 
@@ -565,6 +570,8 @@ def learner_loop(
     agent,
     replay_buffer,
     demo_buffer,
+    replay_history: list[dict[str, Any]],
+    demo_history: list[dict[str, Any]],
     wandb_logger,
 ) -> None:
     from agentlace.trainer import TrainerServer
@@ -690,12 +697,14 @@ def learner_loop(
                 "buffer",
                 step,
                 received_transitions["actor_env"],
+                all_transitions=replay_history,
             )
             received_transitions["actor_env_intvn"] = save_pending_transitions(
                 args.checkpoint_path,
                 "demo_buffer",
                 step,
                 received_transitions["actor_env_intvn"],
+                all_transitions=demo_history,
             )
 
         if (
@@ -712,12 +721,14 @@ def learner_loop(
             "buffer",
             final_step,
             received_transitions["actor_env"],
+            all_transitions=replay_history,
         )
         save_pending_transitions(
             args.checkpoint_path,
             "demo_buffer",
             final_step,
             received_transitions["actor_env_intvn"],
+            all_transitions=demo_history,
         )
     save_checkpoint(args.checkpoint_path, agent, final_step)
 
@@ -818,12 +829,12 @@ def restore_saved_transitions(
     *,
     spec: SerlObservationSpec,
     action_dim: int,
-) -> int:
+) -> list[dict[str, Any]]:
     buffer_dir = checkpoint_path / folder_name
     if not buffer_dir.exists():
-        return 0
+        return []
 
-    count = 0
+    restored_transitions: list[dict[str, Any]] = []
     for path in sorted(buffer_dir.glob("transitions_*.pkl")):
         with path.open("rb") as f:
             transitions = pkl.load(f)
@@ -833,12 +844,13 @@ def restore_saved_transitions(
             replay_buffer.insert(
                 normalize_transition(transition, spec, action_dim=action_dim)
             )
-            count += 1
-    if count:
+            restored_transitions.append(copy.deepcopy(transition))
+    if restored_transitions:
         print_green(
-            f"Restored {count} transition(s) from {buffer_dir} into {folder_name}."
+            f"Restored {len(restored_transitions)} transition(s) "
+            f"from {buffer_dir} into {folder_name}."
         )
-    return count
+    return restored_transitions
 
 
 def save_pending_transitions(
@@ -846,6 +858,8 @@ def save_pending_transitions(
     folder_name: str,
     step: int,
     pending_transitions: list[dict[str, Any]],
+    *,
+    all_transitions: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     if not pending_transitions:
         return pending_transitions
@@ -856,6 +870,15 @@ def save_pending_transitions(
     with path.open("wb") as f:
         pkl.dump(pending_transitions, f)
     print_green(f"Saved {len(pending_transitions)} transition(s) to {path}.")
+
+    if all_transitions is not None:
+        all_transitions.extend(copy.deepcopy(pending_transitions))
+        all_path = buffer_dir / "all.pkl"
+        with all_path.open("wb") as f:
+            pkl.dump(all_transitions, f)
+        print_green(
+            f"Saved cumulative {len(all_transitions)} transition(s) to {all_path}."
+        )
     return []
 
 

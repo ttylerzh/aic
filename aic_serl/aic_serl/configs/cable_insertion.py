@@ -57,9 +57,9 @@ class CableInsertionTrainConfig:
     auto_intervention_force_threshold: float = 0.0
     auto_intervention_force_delta_threshold: float = 12.0
     auto_intervention_force_baseline_steps: int = 8
-    auto_intervention_no_z_progress_steps: int = 8
-    auto_intervention_min_z_progress: float = 0.0002
-    auto_intervention_min_z_action: float = 0.2
+    auto_intervention_no_z_progress_steps: int = 20
+    auto_intervention_min_z_progress: float = 0.0001
+    auto_intervention_min_z_action: float = 0.35
     auto_intervention_timeout_step: int = 80
     auto_intervention_takeover_steps: int = 8
     auto_intervention_expert_linear_gain: float = 4.0
@@ -73,8 +73,8 @@ class CableInsertionTrainConfig:
     auto_intervention_recover_z_offset: float = 0.08
     auto_intervention_full_z_offset: float = 0.2
     auto_intervention_escape_enabled: bool = True
-    auto_intervention_escape_distance: float = 0.04
-    auto_intervention_escape_z_offset: float = 0.015
+    auto_intervention_escape_distance: float = 0.01
+    auto_intervention_escape_z_offset: float = 0.0
     auto_intervention_escape_tolerance: float = 0.006
     auto_intervention_escape_max_steps: int = 24
     auto_intervention_retract_steps: int = 8
