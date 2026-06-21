@@ -25,7 +25,7 @@ class AutoExpertInterventionConfig:
     timeout_step: int = 80
     takeover_steps: int = 8
     min_expert_action_norm: float = 0.15
-    full_takeover_probability: float = 0.3
+    full_takeover_probability: float = 0.8
     recover_z_offset: float = 0.2
     full_z_offset: float = 0.2
     escape_enabled: bool = True

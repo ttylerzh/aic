@@ -30,7 +30,7 @@ class CableInsertionTrainConfig:
     batch_size: int = 256
     cta_ratio: int = 2
     discount: float = 0.97
-    max_steps: int = 20000
+    max_steps: int = 5000
     actor_max_episode_steps: int = 300
     intervention_extra_steps: int = 180
     replay_buffer_capacity: int = 10000

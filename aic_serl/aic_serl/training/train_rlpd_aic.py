@@ -250,7 +250,7 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
         raise FileNotFoundError(
             "No demo pickle found. Pass --demo-path data/demos or one or more .pkl files."
         )
-    inserted = load_demo_transitions(
+    inserted, offline_demo_history = load_demo_transitions(
         demo_paths,
         demo_buffer,
         spec=make_cable_insertion_observation_spec(config),
@@ -271,7 +271,7 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
             spec=make_cable_insertion_observation_spec(config),
             action_dim=config.action_dim,
         )
-        demo_history = restore_saved_transitions(
+        demo_history = offline_demo_history + restore_saved_transitions(
             args.checkpoint_path,
             "demo_buffer",
             demo_buffer,
@@ -280,7 +280,8 @@ def train_learner(args: argparse.Namespace, config: CableInsertionTrainConfig) -
         )
     else:
         replay_history = []
-        demo_history = []
+        demo_history = offline_demo_history
+    write_cumulative_transitions(args.checkpoint_path, "demo_buffer", demo_history)
 
     if args.dry_run:
         print_green("Dry run complete. Exiting before learner loop.")
@@ -866,20 +867,74 @@ def save_pending_transitions(
 
     buffer_dir = checkpoint_path / folder_name
     buffer_dir.mkdir(parents=True, exist_ok=True)
+    data_source = data_source_for_folder(folder_name)
+    transitions_to_save = [
+        mark_transition_data_source(transition, data_source=data_source)
+        for transition in pending_transitions
+    ]
     path = buffer_dir / f"transitions_{step}.pkl"
     with path.open("wb") as f:
-        pkl.dump(pending_transitions, f)
+        pkl.dump(transitions_to_save, f)
     print_green(f"Saved {len(pending_transitions)} transition(s) to {path}.")
 
     if all_transitions is not None:
-        all_transitions.extend(copy.deepcopy(pending_transitions))
-        all_path = buffer_dir / "all.pkl"
-        with all_path.open("wb") as f:
-            pkl.dump(all_transitions, f)
-        print_green(
-            f"Saved cumulative {len(all_transitions)} transition(s) to {all_path}."
-        )
+        all_transitions.extend(copy.deepcopy(transitions_to_save))
+        write_cumulative_transitions(checkpoint_path, folder_name, all_transitions)
     return []
+
+
+def write_cumulative_transitions(
+    checkpoint_path: Path,
+    folder_name: str,
+    all_transitions: list[dict[str, Any]],
+) -> None:
+    if not all_transitions:
+        return
+    buffer_dir = checkpoint_path / folder_name
+    buffer_dir.mkdir(parents=True, exist_ok=True)
+    all_path = buffer_dir / "all.pkl"
+    with all_path.open("wb") as f:
+        pkl.dump(all_transitions, f)
+    print_green(
+        f"Saved cumulative {len(all_transitions)} transition(s) to {all_path}."
+    )
+
+
+def data_source_for_folder(folder_name: str) -> str:
+    if folder_name == "demo_buffer":
+        return "online_intervention"
+    if folder_name == "buffer":
+        return "online_replay"
+    return folder_name
+
+
+def mark_transition_data_source(
+    transition: dict[str, Any],
+    *,
+    data_source: str,
+    source_path: Path | None = None,
+    source_transition_index: int | None = None,
+    terminal_success: bool = False,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    result = copy.deepcopy(transition)
+    infos = result.get("infos", {})
+    if not isinstance(infos, dict):
+        infos = {"original_infos": infos}
+    else:
+        infos = copy.deepcopy(infos)
+    if overwrite or "data_source" not in infos:
+        infos["data_source"] = data_source
+    if source_path is not None:
+        infos["source_path"] = str(source_path)
+    if source_transition_index is not None:
+        infos["source_transition_index"] = int(source_transition_index)
+    result["infos"] = infos
+    if terminal_success:
+        result["rewards"] = 1.0
+        result["dones"] = True
+        result["masks"] = np.float32(0.0)
+    return result
 
 
 def expand_demo_paths(inputs: list[str]) -> list[Path]:
@@ -904,8 +959,9 @@ def load_demo_transitions(
     spec: SerlObservationSpec,
     action_dim: int,
     terminal_reward: bool = False,
-) -> int:
+) -> tuple[int, list[dict[str, Any]]]:
     count = 0
+    demo_history: list[dict[str, Any]] = []
     for path in paths:
         with path.open("rb") as f:
             transitions = pkl.load(f)
@@ -913,16 +969,27 @@ def load_demo_transitions(
             raise ValueError(f"Expected list of transitions in {path}")
         for transition_index, transition in enumerate(transitions):
             is_last = transition_index == len(transitions) - 1
+            terminal_success = terminal_reward and is_last
             replay_buffer.insert(
                 normalize_transition(
                     transition,
                     spec,
                     action_dim=action_dim,
-                    terminal_success=terminal_reward and is_last,
+                    terminal_success=terminal_success,
+                )
+            )
+            demo_history.append(
+                mark_transition_data_source(
+                    transition,
+                    data_source="offline_demo",
+                    source_path=path,
+                    source_transition_index=transition_index,
+                    terminal_success=terminal_success,
+                    overwrite=True,
                 )
             )
             count += 1
-    return count
+    return count, demo_history
 
 
 def normalize_transition(

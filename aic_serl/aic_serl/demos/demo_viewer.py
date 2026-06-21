@@ -19,7 +19,44 @@ import numpy as np
 
 
 IMAGE_KEYS = ("left", "center", "right", "wrist", "front")
-MAX_STATE_DIMS = 12
+ACTION_LINEAR_SCALE_M = 0.003
+STATE_LABELS = (
+    "tcp_x",
+    "tcp_y",
+    "tcp_z",
+    "tcp_roll",
+    "tcp_pitch",
+    "tcp_yaw",
+    "tcp_vx",
+    "tcp_vy",
+    "tcp_vz",
+    "tcp_wx",
+    "tcp_wy",
+    "tcp_wz",
+    "force_x",
+    "force_y",
+    "force_z",
+    "torque_x",
+    "torque_y",
+    "torque_z",
+)
+ACTION_LABELS = ("action_x", "action_y", "action_z")
+ACTION_DELTA_LABELS = ("dx_m", "dy_m", "dz_m")
+TRAINING_INFO_KEYS = (
+    "success",
+    "succeed",
+    "truncated",
+    "motion_update_sent",
+    "z_offset",
+    "plug_port_distance",
+    "target_position_error",
+    "success_hold_steps_remaining",
+    "auto_intervention",
+    "auto_intervention_lift_z_error",
+    "auto_intervention_align_xy_error",
+    "auto_intervention_align_z_error",
+    "workspace_safety_clipped",
+)
 
 
 @dataclass(frozen=True)
@@ -223,37 +260,73 @@ def build_numeric_series_groups(transitions: list[dict[str, Any]]) -> list[DemoS
     groups = []
 
     action_group = build_vector_series(
-        "Action",
+        "Action (normalized; controller delta = action * 0.003 m)",
         "action",
         [t.get("actions") for t in transitions],
+        labels=ACTION_LABELS,
     )
     if action_group is not None:
         groups.append(action_group)
+
+    action_delta_group = build_vector_series(
+        "Action Delta (meters per control step)",
+        "delta_m",
+        [scaled_action(t.get("actions")) for t in transitions],
+        labels=ACTION_DELTA_LABELS,
+    )
+    if action_delta_group is not None:
+        groups.append(action_delta_group)
 
     state_group = build_vector_series(
         "Observation State",
         "state",
         [get_observation_state(t) for t in transitions],
-        max_dims=MAX_STATE_DIMS,
+        labels=STATE_LABELS,
     )
     if state_group is not None:
         groups.append(state_group)
 
-    scalar_group = build_scalar_series_group(transitions)
-    if scalar_group is not None:
-        groups.append(scalar_group)
+    next_state_group = build_vector_series(
+        "Next Observation State",
+        "next_state",
+        [get_next_observation_state(t) for t in transitions],
+        labels=STATE_LABELS,
+    )
+    if next_state_group is not None:
+        groups.append(next_state_group)
+
+    train_target_group = build_train_target_series_group(transitions)
+    if train_target_group is not None:
+        groups.append(train_target_group)
+
+    info_group = build_info_series_group(transitions)
+    if info_group is not None:
+        groups.append(info_group)
 
     return groups
 
 
-def build_scalar_series_group(transitions: list[dict[str, Any]]) -> DemoSeries | None:
+def build_train_target_series_group(transitions: list[dict[str, Any]]) -> DemoSeries | None:
     labels: list[str] = []
     columns: list[np.ndarray] = []
     add_scalar_series(labels, columns, "reward", [t.get("rewards") for t in transitions])
     add_scalar_series(labels, columns, "mask", [t.get("masks") for t in transitions])
     add_scalar_series(labels, columns, "done", [t.get("dones") for t in transitions])
 
-    for info_key in find_numeric_info_keys(transitions):
+    if not columns:
+        return None
+    return DemoSeries(
+        title="Reward / Mask / Done",
+        labels=labels,
+        values=np.column_stack(columns),
+    )
+
+
+def build_info_series_group(transitions: list[dict[str, Any]]) -> DemoSeries | None:
+    labels: list[str] = []
+    columns: list[np.ndarray] = []
+
+    for info_key in find_training_info_keys(transitions):
         add_scalar_series(
             labels,
             columns,
@@ -264,7 +337,7 @@ def build_scalar_series_group(transitions: list[dict[str, Any]]) -> DemoSeries |
     if not columns:
         return None
     return DemoSeries(
-        title="Reward / Done / Info",
+        title="Selected Info (debug only)",
         labels=labels,
         values=np.column_stack(columns),
     )
@@ -276,23 +349,47 @@ def build_vector_series(
     values: Sequence[Any],
     *,
     max_dims: int | None = None,
+    labels: Sequence[str] | None = None,
 ) -> DemoSeries | None:
-    labels: list[str] = []
+    series_labels: list[str] = []
     columns: list[np.ndarray] = []
-    add_vector_series(labels, columns, prefix, values, max_dims=max_dims)
+    add_vector_series(
+        series_labels,
+        columns,
+        prefix,
+        values,
+        max_dims=max_dims,
+        dim_labels=labels,
+    )
     if not columns:
         return None
-    return DemoSeries(title=title, labels=labels, values=np.column_stack(columns))
+    return DemoSeries(title=title, labels=series_labels, values=np.column_stack(columns))
 
 
 def get_observation_state(transition: dict[str, Any]) -> np.ndarray | None:
     observations = transition.get("observations", {})
+    return get_state_from_observation_mapping(observations)
+
+
+def get_next_observation_state(transition: dict[str, Any]) -> np.ndarray | None:
+    observations = transition.get("next_observations", {})
+    return get_state_from_observation_mapping(observations)
+
+
+def get_state_from_observation_mapping(observations: Any) -> np.ndarray | None:
     if not isinstance(observations, Mapping) or "state" not in observations:
         return None
     state = np.asarray(observations["state"])
     if state.ndim > 1:
         state = state.reshape(-1, state.shape[-1])[0]
     return state
+
+
+def scaled_action(action: Any) -> np.ndarray | None:
+    array = to_1d_float_array(action)
+    if array is None:
+        return None
+    return array[:3] * np.float32(ACTION_LINEAR_SCALE_M)
 
 
 def add_vector_series(
@@ -302,6 +399,7 @@ def add_vector_series(
     values: Sequence[Any],
     *,
     max_dims: int | None = None,
+    dim_labels: Sequence[str] | None = None,
 ) -> None:
     arrays = [to_1d_float_array(value) for value in values]
     arrays = [array for array in arrays if array is not None]
@@ -324,7 +422,10 @@ def add_vector_series(
     matrix_array = np.asarray(matrix, dtype=np.float32)
 
     for index in range(width):
-        labels.append(f"{prefix}[{index}]")
+        if dim_labels is not None and index < len(dim_labels):
+            labels.append(str(dim_labels[index]))
+        else:
+            labels.append(f"{prefix}[{index}]")
         columns.append(matrix_array[:, index])
 
 
@@ -369,6 +470,27 @@ def find_numeric_info_keys(transitions: list[dict[str, Any]]) -> list[str]:
         if any(not np.isnan(to_float(value)) for value in values):
             numeric_keys.append(str(key))
     return numeric_keys
+
+
+def find_training_info_keys(transitions: list[dict[str, Any]]) -> list[str]:
+    available_keys = set()
+    for transition in transitions:
+        infos = transition.get("infos", {})
+        if isinstance(infos, Mapping):
+            available_keys.update(infos.keys())
+
+    selected = []
+    for key in TRAINING_INFO_KEYS:
+        if key not in available_keys:
+            continue
+        values = [
+            transition.get("infos", {}).get(key)
+            for transition in transitions
+            if isinstance(transition.get("infos", {}), Mapping)
+        ]
+        if any(not np.isnan(to_float(value)) for value in values):
+            selected.append(key)
+    return selected
 
 
 def to_float(value: Any) -> float:
